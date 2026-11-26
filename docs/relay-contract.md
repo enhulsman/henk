@@ -98,8 +98,8 @@ Per kind:
     group, is never published.
   - **A reaction is not proof that the whole message arrived.** Henk also relays a reaction
     on a message of which only some parts reached the group (a partial send, which he never
-    acks). A receiver that reads consent into a reaction must therefore use a message Henk
-    has acked.
+    acks). A receiver that reads consent into a reaction must therefore use a one-part
+    message, which cannot be partial, or a message Henk has acked.
   - **Meaning is checked after the MAC.** The MAC is verified over the bytes as received.
     Any normalising of the emoji happens only afterwards.
   - **An envelope is one event, not a state.** Each `reaction` envelope says that the owner
@@ -180,10 +180,16 @@ What happens to a discard:
 One rule covers both kinds; "item" below means an inbox `text` or `reaction`.
 
 - **When Pam acks:** once she has durably accepted the item, and before any model work.
+- **An ack Pam cannot publish in time is given up.** If the ack is still unpublished when
+  the model work starts, Pam never sends it: not after her answer, and not for a later
+  duplicate of that `id`. Henk's no-ack rule then applies. Henk counts on an ack never
+  following the answer to its message.
 - **Duplicates:**
   - a duplicate of an `id` that is queued or running is neither queued again nor acked
-    again;
-  - a duplicate of an `id` that is done or failed is acked again.
+    again. One exception: an item Pam accepted but never tried to ack (she stopped between
+    the two) gets that first ack when it is delivered again, before its model work;
+  - a duplicate of an `id` that is done or failed is acked again, unless its ack was given
+    up.
 - **What Henk does with the ack:**
   - an authenticated `ack` whose `ref` names an inbox `text` Henk still holds: Henk marks the
     owner's message read and ends his not-answering period;
@@ -206,8 +212,10 @@ One rule covers both kinds; "item" below means an inbox `text` or `reaction`.
   **is acked again**. A crash between Henk's seen record and his ack therefore cannot leave
   Pam believing a delivered reply was undelivered.
 - **What Pam does with the ack:** an `ack` whose `ref` names one of her pending outbox ids
-  clears it and does nothing else. Any other `ack` is ignored. An ack is never queued, never
-  a turn, and never stored beyond clearing the pending id.
+  clears that id. Before she clears it, Pam may write to disk that this `id` was acked, and
+  when (its time and its place in her arrival order), for a later decision of her own (an approval waits for the ack of its action). Any
+  other `ack` is ignored. An ack is never acknowledged back, never queued as an item and
+  never a turn, and nothing of it is stored beyond that record.
 
 ## Outbound timing
 

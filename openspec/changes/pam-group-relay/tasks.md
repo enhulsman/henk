@@ -8,19 +8,19 @@
 
 ## 1. Owner decisions (before building the parts they shape)
 
-- [ ] 1.1 Owner OKs the three group lines verbatim:
+- [x] 1.1 Owner OKs the three group lines verbatim:
   - `Pam is not answering right now. Your messages wait up to 72 hours.`
   - `Not passed to Pam: I only pass plain text up to about 1,800 characters. Send it again as text, in shorter pieces.`
   - `One message could not be passed to Pam and is lost. Send it again later.`
-- [ ] 1.2 Owner OKs the ntfy texts verbatim: the guard alert, the membership alert, the startup alert and the three discard lines (proposal decision 2).
-- [ ] 1.3 Owner OKs the numbers: 60 s ack timeout, 7-minute sign of life, guard at 30 parts in 10 minutes. The line limits are once per 60 s (not passed) and once per 10 minutes (lost).
-- [ ] 1.4 Owner picks the membership-mismatch behaviour against the configured `members` (pick: pause both ways, alert, resume by itself).
-- [ ] 1.4a Owner picks who may talk to Pam (pick: the owner alone; a configured extra member reads only, and their text is dropped without a line in the group).
-- [ ] 1.5 Owner decides on the metadata-only `relay` audit record (pick: yes). If no, the audit-log delta is dropped and a principle-5 exception joins the wording tasks.
-- [ ] 1.6 Owner OKs the inbound hold: 20 messages, 10 minutes, then the lost line.
-- [ ] 1.7 Owner picks the disappearing-messages timer on the group (pick: 4 weeks).
-- [ ] 1.8 Owner OKs the reworded rule sentences in `design.md` ("Rule and document wording").
-- [ ] 1.9 Owner OKs the reaction rule (proposal decision 9): his emoji on one of Pam's messages of the last 72 hours goes to Pam; removals and every other reaction are ignored without a line; a reaction that cannot be handed on gets the lost line.
+- [x] 1.2 Owner OKs the ntfy texts verbatim: the guard alert, the membership alert, the startup alert and the three discard lines (proposal decision 2).
+- [x] 1.3 Owner OKs the numbers: 60 s ack timeout, 7-minute sign of life, guard at 30 parts in 10 minutes. The line limits are once per 60 s (not passed) and once per 10 minutes (lost).
+- [x] 1.4 Owner picks the membership-mismatch behaviour against the configured `members` (pick: pause both ways, alert, resume by itself).
+- [x] 1.4a Owner picks who may talk to Pam (pick: the owner alone; a configured extra member reads only, and their text is dropped without a line in the group).
+- [x] 1.5 Owner decides on the metadata-only `relay` audit record (pick: yes). If no, the audit-log delta is dropped and a principle-5 exception joins the wording tasks.
+- [x] 1.6 Owner OKs the inbound hold: 20 messages, 10 minutes, then the lost line.
+- [x] 1.7 Owner picks the disappearing-messages timer on the group (pick: 4 weeks).
+- [x] 1.8 Owner OKs the reworded rule sentences in `design.md` ("Rule and document wording").
+- [x] 1.9 Owner OKs the reaction rule (proposal decision 9): his emoji on one of Pam's messages of the last 72 hours goes to Pam; removals and every other reaction are ignored without a line; a reaction that cannot be handed on gets the lost line.
 
 ## 2. Contract artefacts and tests first
 

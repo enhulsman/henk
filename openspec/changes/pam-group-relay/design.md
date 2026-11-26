@@ -54,8 +54,9 @@ Constraints carried in:
 
 **Non-Goals:**
 - Deciding anything about Pam's approvals. Pam's own change `signal-approvals` (Pam
-  repository) lets the owner OK one of Pam's actions with `yes` or a thumbs-up. Henk's part is
-  only to carry the text and the reaction; his own approval gate stays out of the group.
+  repository) lets the owner OK one of Pam's actions with a thumbs-up on her confirmation
+  message. Henk's part is only to carry the text and the reaction; his own approval gate
+  stays out of the group.
 - Attachments, edits, quoted content and typing indicators in the group. Reactions other
   than the owner's on Pam's messages, and removing a reaction.
 - Pam on rp5.
@@ -196,7 +197,7 @@ The agent-relay spec says "SHALL implement relay contract v1" and adds only Henk
 Why authenticate and bind direction: the vps can delay or drop relay traffic but cannot
 forge it. It also cannot turn a captured Pam reply into an owner instruction, or an owner
 text into a Pam message. That matters now: Pam's `signal-approvals` change acts on the
-owner's `yes` and thumbs-up, so a forged or turned-around envelope would be an approval.
+owner's thumbs-up, so a forged or turned-around envelope would be an approval.
 
 Alternatives:
 - **No MAC.** Anyone with vps root could write into the owner's Pam group under Henk's number.
@@ -508,7 +509,7 @@ therefore enters the in-memory lookup when `send_relay` returns, before the ack 
 It is persisted with the seen entry, and the seen record is loaded before the receive loop
 starts, so no reaction is looked up against an empty table after a restart. A crash between
 the send and the write loses that one mapping: a thumbs-up on that message then does
-nothing, and `yes` still works.
+nothing. Pam's approval lapses unanswered and the owner asks her again.
 
 **Persisted, ids only.** The owner decided the table is persisted (2026-11-26), so a thumbs-up
 given after a Henk restart still counts. It lives in the seen record that D7 already
@@ -727,8 +728,9 @@ verbatim, then the replacement.
   fails, the receipt is dropped from scope and the not-answering line remains.
 - **[The reaction mapping rests on the bridge's send response and reaction fields]** → Task
   7.3 confirms that the send response's timestamp equals a reaction's
-  `targetSentTimestamp`. If it does not, reactions are not relayed, and Pam's approvals
-  work by `yes` alone.
+  `targetSentTimestamp`. If it does not, reactions are not relayed, and Pam's approvals,
+  which take a thumbs-up only, cannot be given in Signal: they stay switched off and the
+  owner approves in the Claude app as today.
 - **[A reaction on a Pam message older than 72 hours does nothing, without a word]** →
   Accepted. Pam's approvals expire in minutes, and Pam gives no other reaction a meaning in
   this version.
@@ -743,10 +745,11 @@ verbatim, then the replacement.
   never appears.
 - **[Relay key leak]** → The contract's stop-both rotation. The vps never holds the key.
 - **[Both ends hold the one key, so each must trust the other]** → A compromised Henk could
-  forge the owner's `yes` or thumbs-up toward Pam, and so approve one of Pam's held actions.
+  forge the owner's thumbs-up toward Pam, and so approve one of Pam's held actions.
   Accepted and stated: Henk is in Pam's trust boundary for approvals, as he is for every
-  owner message. The vps is not: it can delay or drop, never forge. Pam's change binds an
-  answer to its offer by time and by message, which covers a delayed or replayed envelope.
+  owner message. The vps is not: it can delay or drop, never forge. Pam's change binds a
+  thumbs-up to the one confirmation message it names, which covers a delayed or replayed
+  envelope.
   Taking Henk out of that boundary would need the owner's own device to sign, which Signal
   does not offer here.
 - **[The group is recreated with a new id]** → The startup check keeps the relay off and
