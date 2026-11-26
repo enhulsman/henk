@@ -1,0 +1,298 @@
+# Relay contract v1
+
+The wire contract between Henk (on rp5) and Pam (on the owner's workstation) for the Pam
+relay. Henk carries the owner's text from one Signal group to Pam and Pam's text back into
+that group. This document is the single canonical statement of everything on the wire.
+
+- Henk's `agent-relay` spec and Pam's `signal-chat` spec each say "SHALL implement relay
+  contract v1" and add only their own behaviour.
+- Where they and this document disagree, this document wins, and the spec is fixed.
+
+Contract version: **v1**. Any change to a rule below is a new version, with a new fixture
+and a changelog line.
+
+## Transport
+
+- **Broker:** the self-hosted ntfy instance on the vps. Both sides reach it over the tailnet
+  at `http://vps:2586`, so relay text never crosses Cloudflare. The owner's other ntfy
+  pushes still use the public hostname and are not part of this contract.
+- **Access:** both topics are deny-all. Anonymous access is refused.
+- **Message format:** each relay message is one ntfy message whose body is one envelope.
+- **Server retention:** the cache keeps messages for 72 hours (`cache-duration: 72h`,
+  recorded in the homelab docs, `services/monitoring.md`, ntfy section). The cache file is
+  excluded from backups.
+
+### Topics and grants
+
+| Topic | Henk (his existing ntfy user) | Pam (ntfy user `pam-relay`) | Anyone else |
+|---|---|---|---|
+| `pam-inbox` | write only | read only | nothing |
+| `pam-outbox` | read only | write only | nothing |
+
+Pam's existing push token stays push-only and holds no grant on either topic.
+
+### Who publishes what
+
+| Topic | Publisher | Kinds | Meaning |
+|---|---|---|---|
+| `pam-inbox` | Henk | `text` | one owner message from the relay group |
+| `pam-inbox` | Henk | `ack` | Henk has sent every part of Pam's outbox text `ref` to Signal |
+| `pam-outbox` | Pam | `text` | one part of Pam's message for the relay group |
+| `pam-outbox` | Pam | `ack` | Pam has durably accepted Henk's inbox text `ref` |
+
+## Envelope
+
+The body of every relay message is one JSON object:
+- encoded as UTF-8 without ASCII escaping (Python: `json.dumps(obj, ensure_ascii=False)`);
+- at most **3000 bytes** as published.
+
+It has exactly these fields:
+
+| Field | JSON type | Rule |
+|---|---|---|
+| `v` | integer | `1` |
+| `id` | string | a version-4 UUID in canonical lowercase 36-character form; fresh per message |
+| `ts` | integer | Unix time in milliseconds on the publisher's clock (Henk's inbox `text`: the Signal message's timestamp) |
+| `kind` | string | `"text"` or `"ack"` |
+| `text` | string | the message text (`text`); `""` (`ack`) |
+| `ref` | string | `""` (`text`); the `id` being acknowledged (`ack`) |
+| `part` | array of two integers | `[i, n]` |
+| `mac` | string | 64 lowercase hexadecimal characters (see MAC) |
+
+Typing rules:
+- `v`, `ts`, `i` and `n` are JSON integers. A boolean, a float (including `1.0`) or a string
+  in their place makes the envelope malformed.
+- A missing field, a field of the wrong type, or a value outside its rule makes the envelope
+  malformed.
+- Unknown extra fields are ignored: they are never acted on and the MAC does not cover them.
+
+Per kind:
+- **`text`**
+  - `text` is non-empty and at most **1800 bytes** of UTF-8, on **both topics**. On
+    `pam-outbox` the cap is per part: every outbox part is at most 1800 bytes, because Henk
+    sends each part as one Signal message under his 2000-byte send budget. Pam splits a longer
+    reply into up to 4 parts of at most 1800 bytes each.
+  - `ref` is `""`.
+  - `part` is `[i, n]` with `1 <= i <= n <= 4`.
+  - On `pam-inbox`, `part` is always `[1, 1]`: Henk never splits; any other `part` there is
+    malformed.
+  - On `pam-outbox`, the parts of one message share one `id`. Each part has its own
+    envelope, `ts` and `mac`.
+- **`ack`**
+  - `text` is `""`, `part` is `[1, 1]`, and `ref` is the `id` of the `text` being
+    acknowledged.
+
+## Key
+
+- **Format:** one shared key, exactly **64 hexadecimal characters**, either case. Surrounding
+  whitespace (a trailing newline included) is trimmed before checking.
+- **Decoding:** it decodes to the 32 bytes used as the HMAC key.
+- **Bad key:** anything else (too short, too long, non-hexadecimal) refuses startup on either
+  side, without echoing the value.
+- **Location:** the key exists only on rp5 (Henk's `.env`, `PAM_RELAY_HMAC_KEY`) and on the
+  workstation (Pam's config). It is never on the vps.
+
+### Rotation
+
+v1 has no key id, so rotation is a stop-both procedure:
+
+1. Remove Henk's `signal.relays` entry and restart Henk.
+2. Stop Pam's listener.
+3. Place the new key on both hosts.
+4. Start Pam's listener, then restore the `signal.relays` entry and restart Henk.
+
+Envelopes cached under the old key are then discarded as bad MACs on both sides. That loss
+is expected and stated in both runbooks.
+
+## MAC
+
+`mac` is the lowercase hexadecimal HMAC-SHA256, under the 32-byte key, of the UTF-8 encoding
+of this canonical string:
+
+```
+v|topic|id|ts|kind|ref|part|text
+```
+
+- The fields are joined by `|` in exactly this order.
+- `v` and `ts` are written in decimal, without sign or leading zeros.
+- `topic` is the literal name of the topic: the one the envelope is published on (publisher)
+  or read from (receiver), either `pam-inbox` or `pam-outbox`. **It is not an envelope
+  field**: each side inserts it. An authentic envelope copied to the other topic therefore
+  fails verification. The MAC binds direction.
+- `part` is written `i,n` (for example `1,1`), with no brackets or spaces.
+- `text` is last, so a `|` inside it is unambiguous. `id` and `ref` cannot contain `|`.
+- Receivers compare in constant time. A `mac` that is not 64 lowercase hexadecimal
+  characters, or that does not match, is a bad MAC.
+
+## Checks on receipt
+
+Each receiver applies these checks in order and discards the envelope at the first failure:
+
+1. Body at most 3000 bytes and valid JSON object, all fields present and typed as above.
+   Otherwise: cause **malformed**.
+2. MAC as above, with the topic it was read from. Otherwise: cause **bad MAC**.
+3. `ts` not older than 72 hours and not more than 300 seconds in the future on the
+   receiver's clock. Otherwise: cause **clock**.
+4. The kind is allowed on that topic for that receiver (see "Who publishes what"; the
+   inbox-`part` rule above). Otherwise: cause **malformed**.
+
+What happens to a discard:
+- Nothing from a discarded envelope is acted on, acknowledged or written to any record.
+- The first discard of each cause per day raises one ntfy line on the receiver's own status
+  topic. The line names the cause and carries no envelope content:
+  - bad MAC: the two keys differ or a message was altered;
+  - clock: a message was dated in the future or too old, so check the clocks;
+  - malformed.
+- Later discards of the same cause that day are counted in the log only.
+
+## Acknowledgement
+
+**An ack is never acknowledged.**
+
+### Pam acknowledges Henk's inbox `text`
+
+- **When Pam acks:** once she has durably accepted it, and before any model work.
+- **Duplicates:**
+  - a duplicate of an `id` that is queued or running is neither queued again nor acked
+    again;
+  - a duplicate of an `id` that is done or failed is acked again.
+- **What Henk does with the ack:**
+  - an authenticated `ack` whose `ref` names an inbox text Henk still holds: Henk marks the
+    owner's message read and ends his not-answering period;
+  - any other `ack` (a re-ack, an unknown `ref`) changes nothing.
+
+### Henk acknowledges Pam's outbox `text`
+
+- **When Henk acks:** only after **all `n` parts** of that `id` have been sent to Signal.
+- **No ack** for a partial send, a stale text, a paused text, a late part or a failed send.
+- **Duplicates:** a duplicate of an `id` Henk has already fully sent is not sent again but
+  **is acked again**. A crash between Henk's seen record and his ack therefore cannot leave
+  Pam believing a delivered reply was undelivered.
+- **What Pam does with the ack:** an `ack` whose `ref` names one of her pending outbox ids
+  clears it and does nothing else. Any other `ack` is ignored. An ack is never queued, never
+  a turn, and never stored beyond clearing the pending id.
+
+## Outbound timing
+
+| Rule | Owner | Value |
+|---|---|---|
+| Part wait | Henk | Henk collects the parts of one `id`. He sends them in `part` order once all `n` are present. Otherwise, 5 seconds after the first part arrived, he sends the parts he has, in order, and closes the `id` (recorded partial, not acked). A part for a closed `id` is recorded late and not sent. |
+| Send-time stale limit | Henk | Henk does not begin sending a `text` whose `ts` is more than **4 minutes (240 s)** old at the moment its first part would go to Signal. It is recorded stale, not sent, not acked. |
+| Undelivered deadline | Pam | An outbox `text` with no ack **8 minutes (480 s)** after Pam published it is undelivered. What Pam does then depends on what it was (see below). |
+
+When an outbox `text` is undelivered:
+- **A nudge** (a message Pam started herself, not an answer to the owner): Pam sends it by her
+  ntfy fallback instead. This is the only case in which relay text goes out by ntfy.
+- **A chat reply** (an answer to an owner message): Pam does **not** send the reply text by
+  ntfy. She raises one ntfy status line saying a reply could not be delivered, without the
+  reply text.
+
+**Constraint:** Pam's deadline must be at least Henk's stale limit, plus Henk's worst-case
+send time for 4 parts, plus his ack publish, plus a margin.
+
+### Arithmetic
+
+The figures come from the Henk code at the time of writing:
+- `signal.send_timeout_seconds` is `10.0` (`config.yaml`; the `SignalConfig` default in
+  `henk/config.py`). httpx applies it to each transport phase.
+- Each Signal send makes at most **3 attempts** (`max_send_attempts=3`, `SignalAdapter` in
+  `henk/channel/signal.py`; not configurable).
+- Between attempts the adapter waits **1 s, then 2 s** (`backoff_base=1.0`, doubled per
+  failure).
+- A part of at most 1800 bytes is one Signal message under the 2000-byte `safe_length`, so
+  each part is one send sequence.
+- The ack is one ntfy POST under `endpoints.ntfy.timeout_seconds`, which is `10`.
+
+Calculation:
+
+- Per part, nominal worst case (each failed attempt cut off by the 10 s read bound):
+  3 × 10 s + 1 s + 2 s = **33 s**.
+- Four parts: 4 × 33 s = **132 s**.
+- Ack publish: **10 s**.
+- The stale limit is measured when the first part would start. The 5 s part wait and any hold
+  (for example a membership check) are therefore already inside the 240 s.
+- Total from Pam's publish to Henk's ack, nominal worst case: 240 s + 132 s + 10 s =
+  **382 s**.
+- Pam's deadline is 480 s, which leaves a margin of **98 s**.
+
+Not covered by that margin, and accepted:
+- **Waiting behind another Henk send.** The send serialization has no hold timer by design.
+  The measured healthy cost is about 1.1 s per chunk.
+- **The per-phase timeout is not a request total.** A failing attempt can in principle spend
+  connect + write + read + pool = 40 s. That gives 4 × (3 × 40 s + 3 s) = 492 s for four
+  parts.
+
+In these cases Henk's ack can reach Pam after her deadline:
+- For a nudge, Pam has already sent it by ntfy, so the owner may get it twice (in the group
+  and by ntfy). For a chat reply, the owner gets Pam's "could not be delivered" status line
+  and then the reply in the group anyway.
+- Pam ignores the late ack, because its `ref` no longer names a pending id.
+- The failure is loud, never silent.
+
+A clock more than 4 minutes off on either host makes every outbound text stale. That is
+loud as well: Pam's nudge fallback or undelivered status line, and the clock discard line.
+
+## Rate bounds
+
+Both bounds count the same unit: outbox **`text` envelopes**, that is, parts. A four-part
+message counts as 4.
+
+- **Pam** publishes at most **4 parts per message** and at most **12 `text` envelopes per
+  rolling 10 minutes**.
+- **Henk's guard** is a backstop above that. When more than **30** `text` envelopes have
+  actually been sent to Signal within **10 minutes**, Henk:
+  - stops sending outbox text;
+  - raises one ntfy alert stating the count and the window;
+  - stays paused until he is restarted.
+
+  Only envelopes Henk actually sent count; stale, duplicate, paused and late envelopes never
+  count.
+
+## Ordering
+
+- Parts of one `id` are put in `part` order by Henk (see Part wait).
+- The relative order of two different `id`s published within the same second is not
+  guaranteed and is accepted.
+
+## Known-answer vector
+
+- **Fixture:** `tests/fixtures/relay_vector_v1.json` in the Henk repository.
+- **Pam's copy:** Pam's repository carries a byte-identical copy, and a test asserts that the
+  copy's SHA-256 equals the value recorded below.
+- **When it is created:** with the Henk tests (pam-group-relay task 2.5), from a throwaway
+  test key that is never deployed.
+- **Coverage:** the text includes a `|` and a non-ASCII character, so the canonical string
+  and the UTF-8 encoding are both exercised.
+
+The fixture's shape:
+
+```json
+{
+  "contract": "relay-v1",
+  "key_hex": "<64 hex characters, test key only>",
+  "vectors": [
+    {
+      "topic": "pam-outbox",
+      "envelope": {"v": 1, "id": "<uuid4>", "ts": 0, "kind": "text", "text": "<text with | and a non-ASCII character>", "ref": "", "part": [1, 2]},
+      "canonical": "<the exact canonical string>",
+      "mac": "<64 lowercase hex>"
+    },
+    {
+      "topic": "pam-inbox",
+      "envelope": {"v": 1, "id": "<uuid4>", "ts": 0, "kind": "ack", "text": "", "ref": "<uuid4>", "part": [1, 1]},
+      "canonical": "<the exact canonical string>",
+      "mac": "<64 lowercase hex>"
+    }
+  ]
+}
+```
+
+(`ts` is any fixed integer. The `envelope` objects carry no `mac`: the expected value is
+`mac` beside them.)
+
+Fixture SHA-256: *not yet recorded.* It is written here when the fixture is created, and
+never edited afterwards without a new contract version.
+
+## Changelog
+
+- v1 (2026-11-26): first version.
