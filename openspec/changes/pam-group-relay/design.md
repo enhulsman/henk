@@ -42,7 +42,10 @@ Constraints carried in:
 - The owner's plain text in one configured group reaches Pam, and Pam's text reaches that group,
   with Henk's model, memory, stores, records and logs never seeing it.
 - The owner is told whenever something he sent is not passed or is lost, and whenever Pam is
-  not answering. Nothing is dropped without a word, except reactions.
+  not answering. Nothing is dropped without a word, except a reaction that is not on one of
+  Pam's recent messages.
+- The owner's emoji on one of Pam's messages reaches Pam, so that Pam can take a thumbs-up
+  as an answer. Henk carries it and never reads meaning into it.
 - One routing decision, made first, with a key no one but the owner can satisfy, and
   robust against malformed input.
 - No new port, listener, volume, mount or ACL grant. One new secret.
@@ -50,9 +53,11 @@ Constraints carried in:
 - Off by default; unset config is today's behaviour exactly.
 
 **Non-Goals:**
-- Approvals by reply or reaction in the group. Planned as a later change; the envelope is
-  authenticated and direction-bound now so that change needs no format break.
-- Attachments, edits, reactions, quoted content and typing indicators in the group.
+- Deciding anything about Pam's approvals. Pam's own change `signal-approvals` (Pam
+  repository) lets the owner OK one of Pam's actions with `yes` or a thumbs-up. Henk's part is
+  only to carry the text and the reaction; his own approval gate stays out of the group.
+- Attachments, edits, quoted content and typing indicators in the group. Reactions other
+  than the owner's on Pam's messages, and removing a reaction.
 - Pam on rp5.
 - A configured member other than the owner talking to Pam. It needs a sender field in the
   contract so Pam knows who is speaking (D9).
@@ -111,6 +116,15 @@ Alternatives considered:
 - **Pam on rp5 with a shared spool volume.** Out of scope.
 - **Reusing existing Henk topics.** Rejected: it mixes grants and readers.
 
+**Kept for now, not for good** (owner, 2026-11-26). ntfy stays the transport in this
+version. It is to be revisited when a better option appears:
+- a direct tailnet link between the workstation and rp5, if one can be had without Henk
+  listening;
+- Pam moving to rp5, where the hop disappears and the hand-over becomes local.
+
+Nothing in the contract depends on ntfy beyond the two topic names: the envelope, the MAC,
+the acks and the timing rules would carry over to another transport.
+
 ### D2. Routing in the Signal adapter, into separate types, behind guards
 
 `SignalAdapter._convert` already sees `dataMessage.groupInfo`. With the relay configured, an
@@ -128,8 +142,14 @@ allowlist uses) equals `owner.id` becomes one of three neutral items:
 - `RelayMembershipChanged()`, carrying no content, for a group-update envelope of the
   configured group, from any sender.
 
+A fourth item covers reactions (D14):
+- `RelayReaction(emoji, timestamp, target_ref)` for a reaction from the owner in the
+  configured group that sets an emoji on a message whose author is Henk's own account.
+  `emoji` is declared `repr=False`.
+
 Everything else converts exactly as today and is dropped by the allowlist as today. That
-includes reactions, other senders, Henk's own account and sync copies.
+includes every other reaction (a removed one, one on the owner's own message, anyone
+else's), other senders, Henk's own account and sync copies.
 
 **Guards.** The relay branch checks `isinstance` on `groupInfo` and every nested field it
 reads, and is wrapped so that any exception drops that one item with a text-free log line
@@ -140,8 +160,13 @@ while the receive loop continues. The existing `messages()` loop catches only
 therefore cannot pass as complete, whatever the bridge's attachment switch strips from the
 envelope (task 7.4 probes Signal's long-text behaviour live).
 
-**Dispatch.** The `Dispatcher` routes all three types to the relay as its first branch, through
-a bounded queue with `put_nowait`. A full queue records `lost` and never blocks the loop.
+**Dispatch.** The `Dispatcher` routes all four types to the relay as its first branch.
+Messages and matched reactions go through a bounded queue with `put_nowait`; a full queue
+records `lost` and never blocks the loop. Two things do not take the queue:
+- a membership-changed notice marks the last member read as stale at once (D9), so a full
+  queue cannot hide it;
+- a reaction is looked up before admission (D14), so one that names no Pam message never
+  takes a place or counts as lost.
 None of the types has a path to `core.submit`, `gate.deliver` or `gate.deliver_reaction`.
 
 **Why separate types**, not a flag on `InboundMessage`: approval-reactions D3 made the same
@@ -170,7 +195,8 @@ The agent-relay spec says "SHALL implement relay contract v1" and adds only Henk
 
 Why authenticate and bind direction: the vps can delay or drop relay traffic but cannot
 forge it. It also cannot turn a captured Pam reply into an owner instruction, or an owner
-text into a Pam message. That matters once approvals by reply exist.
+text into a Pam message. That matters now: Pam's `signal-approvals` change acts on the
+owner's `yes` and thumbs-up, so a forged or turned-around envelope would be an approval.
 
 Alternatives:
 - **No MAC.** Anyone with vps root could write into the owner's Pam group under Henk's number.
@@ -193,8 +219,9 @@ lines cover what it would prove.
   envelope (`part` `[1,1]`, `ts` = the Signal timestamp, serialized with
   `ensure_ascii=False`). The text must be at most 1800 bytes and the envelope at most
   3000 bytes. Anything else is `NotRelayable`.
-- **Short hold.** A failed publish is retried with backoff, in order. At most 20 messages wait,
-  for at most 10 minutes. After that the message is lost.
+- **Short hold.** A failed publish is retried with backoff, in order. At most 20 items wait
+  (messages and relayed reactions together), for at most 10 minutes. After that the item is
+  lost.
 - **Announced loss.** A message is lost when it waits too long, finds the queue full, or the
   process stops while it waits. Each loss gets a `relay` record `lost` and the lost line, at
   most once per 10 minutes. A hard kill while a message waits is the one unannounced loss;
@@ -202,7 +229,7 @@ lines cover what it would prove.
 
 | Situation | Record | Owner sees |
 |---|---|---|
-| Published | `published` | read tick when Pam acks |
+| Published | `published` | read tick when Pam acks (a relayed reaction shows no tick) |
 | Not relayable (attachment, too long, edit, delete, sticker, bodiless) | `not_relayed` | not-passed line (at most once per 60 s) |
 | Waited more than 10 minutes, queue full, or graceful stop | `lost` | lost line (at most once per 10 minutes) |
 | Hard kill while waiting | none | a message that never turns read |
@@ -232,7 +259,12 @@ either holds:
   authenticated outbox `text`, whatever its outcome.
 
 The count of acked-and-unanswered messages goes up by one per ack naming a held message and
-down by one, never below zero, per new outbox `text` id. Pam runs one turn at a time with a
+down by one, never below zero, per new outbox `text` id. An ack whose `ts` is earlier than
+the `ts` of an outbox text already received does not count up. Pam acks before she starts a
+turn, so that ack belongs to a message whose answer is already in; ntfy does not guarantee
+the order of two publishes within one second, and `/new` is answered that fast. Without
+this rule an answer that overtook its ack would leave the count at one for good, and Henk
+would call Pam silent 7 minutes later. The rule can only disarm, never send a false line. Pam runs one turn at a time with a
 300-second turn limit, and every finished turn produces an outbox text. Measuring from the
 latest sign of life, not from each message's own ack, keeps a queue of messages behind one
 long turn from looking like silence.
@@ -240,8 +272,14 @@ long turn from looking like silence.
 **Imprecision accepted.** A Pam message that is not an answer (a nudge) also counts down.
 That can only shorten the time the 7-minute rule is armed, never send a false line.
 
-**When the period ends.** Only an authenticated ack whose `ref` names a relayed message Henk
-still holds ends it. A re-ack or an unknown `ref` changes nothing, so a crash-looping Pam
+**Reactions.** A relayed reaction is held by its envelope id under the same bounds. No ack
+for it within 60 seconds starts the period like an unacknowledged message, because the
+thumbs-up may be an approval the owner is waiting on. Its ack ends a period and counts as a
+sign of life, but sends no read receipt (Signal shows none for a reaction) and does not
+count as an unanswered message, because Pam need not answer a reaction.
+
+**When the period ends.** Only an authenticated ack whose `ref` names a relayed message or
+reaction Henk still holds ends it. A re-ack or an unknown `ref` changes nothing, so a crash-looping Pam
 that keeps re-acking old ids cannot hide that she is not answering.
 
 The line makes no claim about the cause. Pam's own "I was away" line after a long absence is
@@ -285,16 +323,21 @@ For each authenticated `text` id:
    held for membership.
 3. **Send.** Each part goes through `send_relay` under the one send lock. A part is at most
    1800 bytes, so it is one Signal message.
-4. **Ack.** Once every part is sent, publish an inbox `ack` naming the id. There is no ack
-   for partial, stale, late, paused or failed texts, so Pam's 8-minute deadline catches them:
-   a nudge goes out by her ntfy fallback, and a chat reply becomes one ntfy status line
-   without the reply text (contract, "Outbound timing").
-5. **Record and persist.** Write the `relay` record, then persist the seen entries and the
-   cursor. Both files hold ids only and are pruned at 72 h.
+4. **Persist the seen entry.** When sending ends (all parts sent, or the id closed as
+   partial, stale, paused or failed), write the id's seen entry before anything else. It
+   holds ids only, is pruned at 72 h, and keeps the sent reference `send_relay` returned for
+   every part that was sent, a partial send included (D14).
+5. **Ack.** Once every part is sent and the seen entry is on disk, publish an inbox `ack`
+   naming the id. There is no ack for partial, stale, late, paused or failed texts, so Pam's
+   8-minute deadline catches them: a nudge goes out by her ntfy fallback, and a chat reply
+   becomes one ntfy status line without the reply text (contract, "Outbound timing").
+6. **Record and cursor.** Write the `relay` record (it says whether the ack was published),
+   then persist the cursor.
 
 A duplicate of an id that was already fully sent is not sent again, is recorded `duplicate`,
-and **is acked again**. A crash between the seen record and the ack therefore never leaves
-Pam believing a delivered reply was lost. A crash between a send and its seen record can send
+and **is acked again**. The seen entry is written before the ack, so a crash between the two
+never leaves Pam believing a delivered reply was lost: the replayed text is a duplicate and
+is acked then. A crash between a send and its seen record can send
 that part once more, which is the channel's at-least-once contract.
 
 **Timing.** The contract writes out why 4 and 8 minutes fit Henk's real send timeout (10 s
@@ -306,11 +349,12 @@ silently.
 
 The guard counts outbox `text` envelopes (parts) actually sent to Signal, the same unit as
 Pam's own bound. Stale, duplicate, paused and late envelopes never count, so a replayed
-backlog cannot trip it. Past 30 within 10 minutes:
+backlog cannot trip it. The count is checked before each part. The part that would be the
+31st within 10 minutes is not sent, and:
 - sending stops;
 - skipped texts are recorded `paused` and the cursor advances, so a restart does not replay
   the flood;
-- one alert names the count and the window.
+- one alert names the limit and the window.
 
 The pause lasts until restart. Pam's own bound (12 `text` envelopes per 10 minutes, at most
 4 parts per message) makes this a backstop.
@@ -335,9 +379,15 @@ member talk to Pam is a later change: Pam then has to know who is speaking, whic
 sender field in the contract. Alternative considered: relay every configured member's text
 now, unlabelled. Rejected, because Pam would act on another person's words as the owner's.
 
+**The change notice does not queue.** `RelayMembershipChanged` marks the last read as stale
+at once, outside the bounded inbound queue. During an ntfy outage that queue can be full,
+and a notice dropped there would let Henk keep sending on a roster up to 5 minutes old. The
+pause state is also checked at every publish attempt, so items that were already waiting
+when the relay pauses are recorded `paused`, not published late.
+
 **Mismatch.** Unless the members equal the configured set plus Henk's account, the relay
 pauses in both directions:
-- inbound relay messages are recorded `paused` and not published;
+- inbound relay messages and reactions are recorded `paused` and not published;
 - outbox texts are recorded `paused`, not sent and not acked;
 - nothing goes to the group;
 - one fixed alert goes to the notify topic.
@@ -377,6 +427,8 @@ record carries:
   while v7 is unshipped;
 - `direction`;
 - the envelope id;
+- for `in`, the kind (`text` or `reaction`), and for a reaction the outbox id it names,
+  never the emoji and no byte length;
 - for `out` only, the envelope `ts` (Pam's clock) and parts sent out of `n`;
 - for `notice` only, which line was sent;
 - the byte length;
@@ -435,6 +487,72 @@ signal:
 - **Replay:** the replay entry point builds no relay. `NullChannel` refuses and counts
   `send_relay`.
 
+### D14. Reactions: the owner's emoji on a Pam message
+
+**What is relayed.** The owner sets an emoji on a message in the relay group that Henk sent
+for Pam. Henk publishes one inbox `reaction` envelope: `text` is the emoji, `ref` is the
+outbox `id` of that message (contract, "`reaction`"). Henk does not look at which emoji it
+is. What it means is Pam's rule; in Pam's `signal-approvals` change a thumbs-up on her
+approval message is an OK.
+
+**How Henk knows which message.** A Signal reaction names its target by author and sent
+timestamp. `send_relay` returns the sent reference of each message it sends, minted by the
+same function as an approval prompt's reference (`_mint_sent_ref`). A reaction whose target
+reference is held maps to that outbox id; one that is not is dropped. That one lookup also
+tells Pam's messages from Henk's own three lines, which are never held.
+
+**In memory at once, on disk with the seen record.** The owner can react within a second of
+Pam's message appearing, and on the approval path that is the likely moment. The reference
+therefore enters the in-memory lookup when `send_relay` returns, before the ack publish
+(which can take 10 seconds, or minutes in an ntfy outage) and before anything is written.
+It is persisted with the seen entry, and the seen record is loaded before the receive loop
+starts, so no reaction is looked up against an empty table after a restart. A crash between
+the send and the write loses that one mapping: a thumbs-up on that message then does
+nothing, and `yes` still works.
+
+**Persisted, ids only.** The owner decided the table is persisted (2026-11-26), so a thumbs-up
+given after a Henk restart still counts. It lives in the seen record that D7 already
+persists: sent references and outbox ids, no text, pruned at 72 hours. The file sits on the
+audit volume, which is backed up, so a pruned reference can live on in a backup; it is an
+opaque number and names no person or text. This is the one place a channel reference is
+written to disk, and the channel-adapter delta names it as the third bounded exception. It
+never enters the audit log.
+
+**Order of checks.** The lookup comes first, before the queue and before the membership
+pause. A reaction that names no held reference takes no place in the queue and leaves no
+record, paused or not.
+
+**A reaction that beats the send response.** Signal can show Pam's message on the owner's
+phone before the bridge has answered Henk's send, so a fast thumbs-up can arrive while the
+reference is not yet known. A reaction with an unknown target that arrives while a relay
+send is in flight waits (at most 20, oldest dropped) and is looked up once more when that
+send returns. With no send in flight it is dropped at once.
+
+**Hold and loss.** A relayed reaction takes the same queue as a message (20 items together,
+10 minutes). A lost one gets the lost line, because the owner may be waiting on it. The
+line keeps its wording ("One message could not be passed..."); "send it again" then means
+react again.
+
+**One event, not a state.** The contract says each envelope is one set event. Henk relays
+every set, so swapping a thumbs-up for a heart publishes two envelopes naming the same
+message. What Pam makes of a second one is her rule.
+
+**Dropped without a word:**
+- a removed reaction. Pam acts on a thumbs-up when it arrives, so taking it back later
+  changes nothing, as with Henk's own gate;
+- a reaction on the owner's own message, on Henk's fixed lines, or on a message older than
+  72 hours;
+- anyone else's reaction.
+
+Alternatives:
+- **Relay only a thumbs-up.** Henk would then decide what a reaction means. Rejected: that
+  is Pam's rule, and the contract stays the same when Pam later gives other emoji a meaning.
+- **Keep the table in memory.** Simpler, and no reference on disk. Rejected by the owner's
+  decision: an OK must survive a restart.
+- **Let Pam name the target by Signal timestamp.** Pam would need Signal's timestamps, which
+  she never sees. The outbox id is the one name both sides already share.
+- **Relay removals.** It would need a second kind or a flag, and Pam has no use for it.
+
 ## Where relayed text lives and how it is deleted
 
 Relay text does not cross Cloudflare: Henk reaches ntfy over the tailnet, and Pam uses the
@@ -448,7 +566,7 @@ the public hostname and carry no relay text.
 | Signal service | End-to-end ciphertext in transit | Seconds while rp5 is connected. Undelivered messages are queued for a limited time (inferred, about 30 days) | Automatic on delivery; Signal cannot read it |
 | Bridge on rp5 (signal-cli) | Plaintext in memory while decrypting and encrypting. Attachments switched off and not saved. Message bodies believed not written to its state volume (inferred; task 7.2) | Transit | Nothing kept. The state volume (keys, group membership) is backed up and pushed to the vps, so task 7.2 confirms it holds no message text |
 | Henk process on rp5 | Text in memory until published or sent: normally under a second, at most 10 minutes while waiting during an ntfy outage. The channel reference (not text) until Pam's ack, at most 72 h | Transit | Freed after publish or send; gone on restart. Never written to disk, logs, audit or any store |
-| Henk audit log and relay state files on rp5 | Metadata only: ids, times, sizes, outcomes, cursor | Audit log: indefinite, backed up. Seen ids: 72 h | No text, so nothing to delete |
+| Henk audit log and relay state files on rp5 | Metadata only: ids, times, sizes, outcomes, cursor, and in the seen record the sent reference of each Pam message (D14) | Audit log: indefinite, backed up. Seen ids and sent references: pruned at 72 h, longer in backups of the audit volume | No text, so nothing to delete |
 | vps ntfy cache (`pam-inbox`, `pam-outbox`) | The envelopes, text in clear | Up to 72 h (`cache-duration: 72h`, homelab docs `services/monitoring.md` ntfy section). The cache file is excluded from backups (homelab docs `operations/backup-recovery.md`) | Expires automatically. Sooner: an admin deletes the topics' rows from the vps cache database (procedure documented in the docs task, unverified) |
 | Workstation (Pam) | Whatever Pam keeps | Pam's rules | Governed by Pam's change |
 
@@ -472,8 +590,8 @@ verbatim, then the replacement.
      chat and in one configured group checked to hold only its configured members and Henk's
      number;
      deny-all ntfy topics) — the lethal-trifecta comms leg stays cut — which is *why* his data
-     circles can widen safely. The Pam relay carries the owner's own group text to Pam and
-     Pam's text back to that group only. It is not an output of Henk's model: no turn, tool or
+     circles can widen safely. The Pam relay carries the owner's own group text, and his
+     reactions on Pam's messages, to Pam and Pam's text back to that group only. It is not an output of Henk's model: no turn, tool or
      store touches it."
 3. **NORTH-STAR.md:28-30**
    - Old: "Every Henk message must either genuinely need the owner, or be something the owner
@@ -488,12 +606,12 @@ verbatim, then the replacement.
      only, never his model, memory, stores or records — nor of credentials beyond his own
      scoped tokens."
 5. **NORTH-STAR.md roadmap table:** add a row.
-   - `| 7 | Pam relay | One configured Signal group relayed to Pam on the workstation over two deny-all ntfy topics under relay contract v1 (authenticated, direction-bound); plain text only; membership-checked; Henk's model never sees it |`
+   - `| 7 | Pam relay | One configured Signal group relayed to Pam on the workstation over two deny-all ntfy topics under relay contract v1 (authenticated, direction-bound); plain text and the owner's reactions on Pam's messages only; membership-checked; Henk's model never sees it |`
 6. **AGENTS.md:56**
    - Old: "- DM-allowlisted to the owner only; unknown senders get nothing."
    - New: "- DM-allowlisted to the owner only; unknown senders get nothing. One exception: the
-     owner's text in one configured Signal group is relayed to Pam and never reaches Henk's
-     model."
+     owner's text in one configured Signal group, and his reactions on Pam's messages there,
+     are relayed to Pam and never reach Henk's model."
 7. **AGENTS.md:59-60**
    - Old: "- Runs containerized with scoped tokens only — no `~/.ssh`, no broad API keys, no
      work/Anamata credentials or data, ever (Tier W)."
@@ -506,7 +624,8 @@ verbatim, then the replacement.
      match."
    - New: "- **Owner-only.** Only the configured owner's DMs are processed; everything else
      (strangers, groups) is dropped silently and logged, except the owner's plain text in the
-     one configured Pam group, which is relayed to Pam unread. Empty/unknown senders can never
+     one configured Pam group and his reactions on Pam's messages there, which are relayed to
+     Pam unread. Empty/unknown senders can never
      match."
 9. **README.md:68-69**
    - Old: "- **Scoped secrets only.** No `~/.ssh`, no broad API keys, no work/Anamata
@@ -589,7 +708,8 @@ verbatim, then the replacement.
       - Old: "only the configured owner identity is ever processed, nothing else gets a reply,
         a read receipt, or even a typing indicator"
       - New: "only the configured owner identity is ever processed (in the 1:1 chat, or in the
-        one configured relay group, whose plain text is relayed to Pam unread), nothing else
+        one configured relay group, whose plain text and reactions on Pam's messages are
+        relayed to Pam unread), nothing else
         gets a reply, a read receipt, or even a typing indicator"
 
 ## Risks / Trade-offs
@@ -605,6 +725,13 @@ verbatim, then the replacement.
   regardless.
 - **[A read receipt for a group message may need a different address]** → Task 7.3. If it
   fails, the receipt is dropped from scope and the not-answering line remains.
+- **[The reaction mapping rests on the bridge's send response and reaction fields]** → Task
+  7.3 confirms that the send response's timestamp equals a reaction's
+  `targetSentTimestamp`. If it does not, reactions are not relayed, and Pam's approvals
+  work by `yes` alone.
+- **[A reaction on a Pam message older than 72 hours does nothing, without a word]** →
+  Accepted. Pam's approvals expire in minutes, and Pam gives no other reaction a meaning in
+  this version.
 - **[The member-list endpoint and its identity form are unverified]** → Task 7.5. Until it
   works, the startup check keeps the relay off.
 - **[A clock more than 4 minutes off on either host makes every outbound text stale]** → Loud:
@@ -615,6 +742,13 @@ verbatim, then the replacement.
 - **[A hard kill while messages wait]** → The one unannounced inbound loss; the read tick
   never appears.
 - **[Relay key leak]** → The contract's stop-both rotation. The vps never holds the key.
+- **[Both ends hold the one key, so each must trust the other]** → A compromised Henk could
+  forge the owner's `yes` or thumbs-up toward Pam, and so approve one of Pam's held actions.
+  Accepted and stated: Henk is in Pam's trust boundary for approvals, as he is for every
+  owner message. The vps is not: it can delay or drop, never forge. Pam's change binds an
+  answer to its offer by time and by message, which covers a delayed or replayed envelope.
+  Taking Henk out of that boundary would need the owner's own device to sign, which Signal
+  does not offer here.
 - **[The group is recreated with a new id]** → The startup check keeps the relay off and
   alerts.
 - **[Inbound messages while Henk is down are not buffered]** → Same as the 1:1 chat today

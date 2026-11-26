@@ -84,9 +84,12 @@ Each record SHALL carry exactly these fields:
 - the time it was written;
 - `direction`: `in` for owner to Pam, `out` for Pam to owner, `notice` for a fixed Henk line;
 - for `in` and `out`, the relay envelope id when one exists;
+- for `in` only, the kind of item: `text` or `reaction`, and for a reaction the outbox
+  envelope id it names. A `not_relayed` record carries no kind;
 - for `out` only, the envelope `ts` (Pam's clock) and the number of parts sent out of `n`;
 - for `notice` only, which line was sent (`not_answering`, `not_passed` or `lost`);
-- the UTF-8 byte length of the relayed text, where there is one;
+- the UTF-8 byte length of the relayed text, where there is one (a reaction's record
+  carries none);
 - for `out`, whether an inbox ack was published;
 - an `outcome` drawn from a closed enumeration: `published`, `lost`, `not_relayed`,
   `paused`, `sent`, `partial`, `failed`, `duplicate`, `stale` and `late` for `in` and `out`,
@@ -97,6 +100,7 @@ record's own write time is its time.
 
 A `relay` record SHALL NOT contain any of these:
 - the relayed text or any substring of it;
+- a relayed reaction's emoji;
 - the relay group identifier;
 - any Signal message reference or Signal timestamp;
 - any value taken from an envelope that failed authentication.
@@ -108,6 +112,10 @@ session to close. A failed write SHALL be loud but non-blocking, like every othe
 #### Scenario: A relayed message is receipted without its text or timestamp
 - **WHEN** the owner sends the text "canary-7f3a" in the relay group and it is published to Pam
 - **THEN** one `relay` record with `relay` `pam`, direction `in` and outcome `published` exists, its byte length is 11, it has no `ts` field, and no field of it contains "canary-7f3a", the group identifier, the Signal timestamp or the Signal message reference
+
+#### Scenario: A relayed reaction is receipted without its emoji
+- **WHEN** the owner puts a thumbs-up on Pam's message with outbox id X and the reaction is published to Pam
+- **THEN** one `relay` record with direction `in`, kind `reaction`, the reaction's envelope id, the named outbox id X and outcome `published` exists, and no field of it contains the emoji, a byte length, the Signal timestamp or any Signal message reference
 
 #### Scenario: An outbound message is receipted at its send outcome
 - **WHEN** Pam's two-part outbox text is sent to the relay group and acked

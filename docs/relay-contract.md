@@ -8,8 +8,9 @@ that group. This document is the single canonical statement of everything on the
   contract v1" and add only their own behaviour.
 - Where they and this document disagree, this document wins, and the spec is fixed.
 
-Contract version: **v1**. Any change to a rule below is a new version, with a new fixture
-and a changelog line.
+Contract version: **v1**. v1 is a draft until the fixture's SHA-256 is recorded below.
+From that moment any change to a rule below is a new version, with a new fixture and a
+changelog line.
 
 ## Transport
 
@@ -37,8 +38,9 @@ Pam's existing push token stays push-only and holds no grant on either topic.
 |---|---|---|---|
 | `pam-inbox` | Henk | `text` | one owner message from the relay group |
 | `pam-inbox` | Henk | `ack` | Henk has sent every part of Pam's outbox text `ref` to Signal |
+| `pam-inbox` | Henk | `reaction` | the owner put an emoji on Pam's message `ref` in the relay group |
 | `pam-outbox` | Pam | `text` | one part of Pam's message for the relay group |
-| `pam-outbox` | Pam | `ack` | Pam has durably accepted Henk's inbox text `ref` |
+| `pam-outbox` | Pam | `ack` | Pam has durably accepted Henk's inbox text or reaction `ref` |
 
 ## Envelope
 
@@ -52,10 +54,10 @@ It has exactly these fields:
 |---|---|---|
 | `v` | integer | `1` |
 | `id` | string | a version-4 UUID in canonical lowercase 36-character form; fresh per message |
-| `ts` | integer | Unix time in milliseconds on the publisher's clock (Henk's inbox `text`: the Signal message's timestamp) |
-| `kind` | string | `"text"` or `"ack"` |
-| `text` | string | the message text (`text`); `""` (`ack`) |
-| `ref` | string | `""` (`text`); the `id` being acknowledged (`ack`) |
+| `ts` | integer | Unix time in milliseconds on the publisher's clock (Henk's inbox `text`: the Signal message's timestamp; his inbox `reaction`: the reaction's own Signal timestamp) |
+| `kind` | string | `"text"`, `"ack"` or `"reaction"` |
+| `text` | string | the message text (`text`); `""` (`ack`); the emoji (`reaction`) |
+| `ref` | string | `""` (`text`); the `id` being acknowledged (`ack`); the outbox `id` of the message reacted to (`reaction`) |
 | `part` | array of two integers | `[i, n]` |
 | `mac` | string | 64 lowercase hexadecimal characters (see MAC) |
 
@@ -79,8 +81,32 @@ Per kind:
   - On `pam-outbox`, the parts of one message share one `id`. Each part has its own
     envelope, `ts` and `mac`.
 - **`ack`**
-  - `text` is `""`, `part` is `[1, 1]`, and `ref` is the `id` of the `text` being
-    acknowledged.
+  - `text` is `""`, `part` is `[1, 1]`, and `ref` is the `id` of the `text` or `reaction`
+    being acknowledged.
+- **`reaction`**
+  - Only on `pam-inbox`. A `reaction` on `pam-outbox` is malformed: Pam never reacts.
+  - `text` is the emoji exactly as Signal reports it, non-empty and at most **64 bytes** of
+    UTF-8. A skin-tone or joined emoji is one emoji and fits. Henk passes the bytes on
+    unchanged. Clients differ in whether they add a variation selector (U+FE0F) or a
+    skin-tone modifier, so a receiver that gives an emoji a meaning must normalise before it
+    compares.
+  - `ref` is the outbox `id` of the Pam message the owner reacted to, in the same canonical
+    UUID form as `id`. A reaction on any part of a multi-part message names the message.
+  - `part` is `[1, 1]`.
+  - Henk publishes one only when the owner **sets** an emoji on a message Henk sent for Pam
+    within the last 72 hours. Removing a reaction, and a reaction on anything else in the
+    group, is never published.
+  - **A reaction is not proof that the whole message arrived.** Henk also relays a reaction
+    on a message of which only some parts reached the group (a partial send, which he never
+    acks). A receiver that reads consent into a reaction must therefore use a message Henk
+    has acked.
+  - **Meaning is checked after the MAC.** The MAC is verified over the bytes as received.
+    Any normalising of the emoji happens only afterwards.
+  - **An envelope is one event, not a state.** Each `reaction` envelope says that the owner
+    set that emoji on `ref` at `ts`. Several envelopes may name the same `ref`: the owner
+    changed the emoji, or set it again. A removal is never reported, so a receiver cannot
+    know which emoji, if any, is on the message now. A reaction applies to `ref` and to
+    nothing else.
 
 ## Key
 
@@ -134,7 +160,7 @@ Each receiver applies these checks in order and discards the envelope at the fir
 3. `ts` not older than 72 hours and not more than 300 seconds in the future on the
    receiver's clock. Otherwise: cause **clock**.
 4. The kind is allowed on that topic for that receiver (see "Who publishes what"; the
-   inbox-`part` rule above). Otherwise: cause **malformed**.
+   inbox-`part` rule and the `reaction` rules above). Otherwise: cause **malformed**.
 
 What happens to a discard:
 - Nothing from a discarded envelope is acted on, acknowledged or written to any record.
@@ -149,17 +175,28 @@ What happens to a discard:
 
 **An ack is never acknowledged.**
 
-### Pam acknowledges Henk's inbox `text`
+### Pam acknowledges Henk's inbox `text` and `reaction`
 
-- **When Pam acks:** once she has durably accepted it, and before any model work.
+One rule covers both kinds; "item" below means an inbox `text` or `reaction`.
+
+- **When Pam acks:** once she has durably accepted the item, and before any model work.
 - **Duplicates:**
   - a duplicate of an `id` that is queued or running is neither queued again nor acked
     again;
   - a duplicate of an `id` that is done or failed is acked again.
 - **What Henk does with the ack:**
-  - an authenticated `ack` whose `ref` names an inbox text Henk still holds: Henk marks the
+  - an authenticated `ack` whose `ref` names an inbox `text` Henk still holds: Henk marks the
     owner's message read and ends his not-answering period;
+  - an authenticated `ack` whose `ref` names an inbox `reaction` Henk still holds: Henk ends
+    his not-answering period. There is no read mark, because Signal shows none for a reaction;
   - any other `ack` (a re-ack, an unknown `ref`) changes nothing.
+- **A reaction Pam cannot place:** a `reaction` whose `ref` names no outbox message Pam
+  knows is acked like any other and then ignored.
+- **How long Pam remembers ids:** Pam keeps every accepted inbox `id`, of both kinds, for at
+  least 72 hours plus 300 seconds, the whole window in which the clock check still accepts
+  it. An envelope replayed inside that window is then a duplicate and is never acted on
+  twice. Henk needs no matching rule for outbox texts: his send-time stale limit already
+  stops a replayed text.
 
 ### Henk acknowledges Pam's outbox `text`
 
@@ -239,10 +276,11 @@ message counts as 4.
 
 - **Pam** publishes at most **4 parts per message** and at most **12 `text` envelopes per
   rolling 10 minutes**.
-- **Henk's guard** is a backstop above that. When more than **30** `text` envelopes have
-  actually been sent to Signal within **10 minutes**, Henk:
-  - stops sending outbox text;
-  - raises one ntfy alert stating the count and the window;
+- **Henk's guard** is a backstop above that. Henk sends at most **30** `text` envelopes to
+  Signal within any **10 minutes**. When a further one comes up for sending inside that
+  window, Henk:
+  - does not send it, and stops sending outbox text;
+  - raises one ntfy alert stating the limit and the window;
   - stays paused until he is restarted.
 
   Only envelopes Henk actually sent count; stale, duplicate, paused and late envelopes never
@@ -262,7 +300,8 @@ message counts as 4.
 - **When it is created:** with the Henk tests (pam-group-relay task 2.5), from a throwaway
   test key that is never deployed.
 - **Coverage:** the text includes a `|` and a non-ASCII character, so the canonical string
-  and the UTF-8 encoding are both exercised.
+  and the UTF-8 encoding are both exercised. The `reaction` vector carries a thumbs-up with a
+  skin-tone modifier, so a multi-code-point emoji is exercised as well.
 
 The fixture's shape:
 
@@ -282,6 +321,12 @@ The fixture's shape:
       "envelope": {"v": 1, "id": "<uuid4>", "ts": 0, "kind": "ack", "text": "", "ref": "<uuid4>", "part": [1, 1]},
       "canonical": "<the exact canonical string>",
       "mac": "<64 lowercase hex>"
+    },
+    {
+      "topic": "pam-inbox",
+      "envelope": {"v": 1, "id": "<uuid4>", "ts": 0, "kind": "reaction", "text": "<thumbs-up with a skin-tone modifier>", "ref": "<uuid4>", "part": [1, 1]},
+      "canonical": "<the exact canonical string>",
+      "mac": "<64 lowercase hex>"
     }
   ]
 }
@@ -296,3 +341,8 @@ never edited afterwards without a new contract version.
 ## Changelog
 
 - v1 (2026-11-26): first version.
+- v1 draft, 2026-11-26, before any implementation or fixture existed: adds the kind
+  `reaction` on `pam-inbox` (the owner's emoji on one of Pam's messages), its ack, the
+  id-retention rule and a third fixture vector. Henk's `agent-relay` spec and Pam's
+  `signal-chat` spec are amended alongside, and neither side is enabled before both accept
+  the three-vector fixture.

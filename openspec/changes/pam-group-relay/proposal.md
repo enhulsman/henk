@@ -21,9 +21,9 @@ involved, and they are the only things he ever says there. Pick: these texts.
 
 **2. Henk's alerts on his ntfy topic.** These never go to Signal, and none of them carries
 message text. Pick: these texts.
-- The runaway guard (the numbers follow the config and the actual count):
+- The runaway guard (the numbers follow the config):
 
-  `Henk paused Pam's messages to Signal: <count> were sent within <window> minutes, more than the limit of <max>. Restart Henk to resume.`
+  `Henk paused Pam's messages to Signal: Pam tried to send more than <max> within <window> minutes. Restart Henk to resume.`
 - A group member nobody configured, or a configured one missing:
 
   `Henk paused the Pam relay: the Pam group has members that are not configured, or is missing one. It resumes by itself when the members match the configuration.`
@@ -40,8 +40,9 @@ message text. Pick: these texts.
 - The not-answering line follows **60 seconds** without Pam's pickup. It also follows
   **7 minutes** without any sign of life while Pam has picked up a message and not answered
   it. 7 minutes is her 5-minute turn limit plus margin.
-- The runaway guard trips at **more than 30 of Pam's message parts sent within 10 minutes**.
-  Pam keeps herself to 12 parts per 10 minutes, so this only catches a fault.
+- Henk sends at most **30 of Pam's message parts within 10 minutes**. A 31st is not sent and
+  trips the runaway guard. Pam keeps herself to 12 parts per 10 minutes, so this only catches
+  a fault.
 
 **4. Who may be in the Pam group.** This is configuration, not a fixed rule. Henk's config on
 rp5 lists the allowed members; by default that is you alone (plus Henk's number). To share the
@@ -74,6 +75,13 @@ do not stay on your phone forever. Alternative: off.
 homelab docs. They are quoted old and new in `design.md` under "Rule and document wording".
 Pick: the wording given there.
 
+**9. Reactions.** Pick: an emoji you put on one of Pam's messages goes to Pam. Henk passes it
+on without reading meaning into it; Pam decides what it means (in her approvals change, a
+thumbs-up on her approval message is your OK). It works for Pam's messages of the last
+72 hours. Taking a reaction back, and a reaction on anything else in the group, does nothing
+and gets no line. A reaction that could not be handed on gets the same lost line as a
+message. Alternative: pass only a thumbs-up.
+
 ### What changes for you
 
 - **The group.** You make one Signal group with yourself and Henk's number in it. Whatever
@@ -98,7 +106,8 @@ Pick: the wording given there.
   - Plain text up to about 1,800 characters goes through as one message.
   - A longer text is not split: Henk tells you it was not passed, and you send it in pieces.
   - A photo, file, sticker, edit or delete gets the same line.
-  - A reaction is ignored without a line.
+  - An emoji you put on one of Pam's messages goes to Pam. Taking it back, or reacting to
+    your own message or to one of Henk's lines, does nothing and gets no line.
   - A reply that quotes an earlier message goes through as its own text only; Pam already
     knows her last message.
   - You see no typing indicator in that group.
@@ -107,8 +116,9 @@ Pick: the wording given there.
   within 8 minutes. A reply to you then becomes one ntfy line from Pam saying it could not be
   delivered, without the reply itself; a message Pam started herself (a nudge) comes by ntfy
   instead.
-- **Approvals and commands.** Typing `yes` in the Pam group never approves anything of
-  Henk's, and `/new` there does not reset Henk.
+- **Approvals and commands.** Typing `yes` in the Pam group, or putting a thumbs-up on a
+  message there, never approves anything of Henk's, and `/new` there does not reset Henk.
+  Both go to Pam, who has her own rule for them (Pam's `signal-approvals` proposal).
 - **Everything else is unchanged.** Your 1:1 chat with Henk works exactly as today. Any other
   group is still ignored, and so is what anyone but you types in the Pam group.
 
@@ -146,6 +156,10 @@ mechanism gaps it found.
   - Duplicates are re-acked, not resent.
   - Replies older than 4 minutes are never sent late.
   - A cursor that holds no text survives restarts.
+- **Reactions.** The owner's emoji on one of Pam's messages is relayed as a `reaction`
+  envelope naming that message. Henk keeps, for 72 hours and across restarts, which Signal
+  message belongs to which of Pam's messages: references and ids only, never text. Every
+  other reaction is dropped as today.
 - **Signals to the owner.**
   - A read receipt when Pam acks.
   - The not-answering line when she does not, or when she goes quiet; only an ack for a real
@@ -174,6 +188,7 @@ mechanism gaps it found.
   - model isolation;
   - routing key and robustness;
   - plain-text scope and the not-passed line;
+  - the owner's reaction on a Pam message;
   - bounded inbound hold and the lost line;
   - read receipt on ack and the not-answering line;
   - the three-line rule;
@@ -187,8 +202,9 @@ mechanism gaps it found.
 
 - `channel-adapter`:
   - the allowlist gains the one relay-group exception;
-  - conversion yields relay messages and content-free notices behind type guards;
-  - the contract gains `send_relay` with a fixed destination;
+  - conversion yields relay messages, relay reactions and content-free notices behind type
+    guards;
+  - the contract gains `send_relay` with a fixed destination, returning a sent reference;
   - serialization covers relay sends;
   - acknowledgement covers receipts on Pam's ack.
 - `approval-gate`: keywords and the unrelated-message cancel apply to direct messages only.
@@ -223,12 +239,16 @@ mechanism gaps it found.
     memory in transit;
   - it does not cross Cloudflare;
   - `design.md` has the full table.
+- **Transport.** ntfy is kept for now. `design.md` (D1) records when to revisit it: a direct
+  tailnet link, or Pam moving to rp5, where the hop disappears.
 - **Tests:** 12 existing tests change by extension and 16 stay untouched as proof of
   isolation. Both lists are in `tasks.md`.
 
 ## Left out (later changes)
 
-- Approvals by reply or reaction in the Pam group.
+- Anything about Pam's approvals beyond carrying the owner's text and reaction. That is
+  Pam's own change, `signal-approvals`.
+- Removing a reaction, and reactions on anything but Pam's messages.
 - A configured member other than the owner talking to Pam. Pam would have to know who is
   speaking, which needs a sender field in the relay contract.
 - More than one relayed group (the config is already a list).
@@ -237,5 +257,5 @@ mechanism gaps it found.
 - Encryption of relay bodies. Listed in `design.md` as an alternative: the vps would hold
   ciphertext only, at the cost of a crypto dependency on both sides.
 - Typing indicators in the Pam group.
-- Relaying edits, reactions and quoted content.
+- Relaying edits and quoted content.
 - A key id for rotation without a stop.

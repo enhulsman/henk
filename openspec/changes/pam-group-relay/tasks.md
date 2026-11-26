@@ -20,6 +20,7 @@
 - [ ] 1.6 Owner OKs the inbound hold: 20 messages, 10 minutes, then the lost line.
 - [ ] 1.7 Owner picks the disappearing-messages timer on the group (pick: 4 weeks).
 - [ ] 1.8 Owner OKs the reworded rule sentences in `design.md` ("Rule and document wording").
+- [ ] 1.9 Owner OKs the reaction rule (proposal decision 9): his emoji on one of Pam's messages of the last 72 hours goes to Pam; removals and every other reaction are ignored without a line; a reaction that cannot be handed on gets the lost line.
 
 ## 2. Contract artefacts and tests first
 
@@ -27,6 +28,7 @@
   - a throwaway test key that is never deployed;
   - one outbox `text` vector, `part` `[1,2]`, with a `|` and a non-ASCII character in the text;
   - one inbox `ack` vector;
+  - one inbox `reaction` vector whose `text` is a thumbs-up with a skin-tone modifier;
   - canonical strings and MACs computed by a reference implementation written for this task.
 
   Paste the fixture's SHA-256 into the contract document's "Fixture SHA-256" line and hand the file and hash to the Pam author. The contract forbids changing the fixture without a new version.
@@ -54,6 +56,8 @@
   - a canary string is absent from every store and log: `HENK_LOG_LEVEL=DEBUG`, the real httpx and websockets client classes against local stubs, the canary in and out, absent from the audit log, store file, every file under the audit directory, every turn, every SDK session factory call and the captured logs;
   - a relay failure does not leak the text through an exception;
   - the relay message's repr hides the text;
+  - an emoji canary (a rare emoji relayed as a reaction) is absent from the same places, and from `repr()` of the relay reaction;
+  - a sent-reference canary (a distinctive sent timestamp on a relay send, then reacted to) is present in the seen record and absent from the audit log, every other file under the audit directory, every relay envelope, every turn and every outbound message;
   - no session is touched by relay traffic;
   - the `websockets`, `httpx` and `httpcore` loggers sit at WARNING under `HENK_LOG_LEVEL=DEBUG`.
 - [ ] 2.5 Routing and adapter tests (agent-relay "The routing decision comes first"; channel-adapter "Owner-only allowlist", "Signal transport via signal-cli-rest-api"):
@@ -65,17 +69,33 @@
   - malformed group data cannot stop the direct path: `groupInfo` as a string, a list or null, followed by an answered direct message;
   - a group update for the relay group becomes a membership notice;
   - a relay send reaches only the configured group;
-  - relay unconfigured means every group is dropped.
+  - relay unconfigured means every group is dropped;
+  - an owner reaction on a Henk-sent message in the relay group becomes a relay reaction, with the emoji, the timestamp and a target reference; a removed reaction, a reaction on the owner's own message and anyone else's reaction do not;
+  - `send_relay` returns a sent reference minted by the same function as a prompt reference, and none when the bridge reports no timestamp.
 - [ ] 2.6 Not-relayable tests (agent-relay "Only plain text is relayed, and what is not relayed is said"; channel-adapter "An owner attachment in the relay group becomes a not-relayable notice"). One test per envelope kind, inspecting the keys named in 4.2:
   - a photo gets the not-passed line, and so do a long-text attachment, an `editMessage`, a `remoteDelete`, a sticker and a bodiless message;
   - a 1,900-byte text is not relayed;
   - two refused items in one minute give one line;
-  - a reaction is silent;
+  - a reaction never gets the not-passed line;
   - a quoting reply relays its own text;
   - an envelope with `ensure_ascii` off fits where escaping would not (an emoji-heavy 1,700-byte text).
+- [ ] 2.6a Reaction tests (agent-relay "The owner's reaction on a Pam message is relayed"; contract "`reaction`"):
+  - a thumbs-up on Pam's message is relayed: one inbox `reaction` envelope, `ref` the outbox id, `text` the emoji, `part` `[1,1]`, `ts` the reaction's Signal timestamp;
+  - a reaction on a later part names the message;
+  - the mapping survives a restart (seen record reloaded from disk, before the receive loop starts);
+  - a reaction given before the ack is matched (the ack publish held open by a slow stub);
+  - a part without a sent reference cannot be reacted to, and a partial send's parts can;
+  - a reaction on Henk's own line during a membership pause leaves no record;
+  - a removed reaction, a reaction on one of Henk's fixed lines, on an old message (73 hours) and one with an emoji over 64 bytes are silent: nothing published, no line, no record;
+  - a reaction that cannot be handed on within 10 minutes is recorded `lost` and gets the lost line;
+  - a reaction during a membership pause is recorded `paused` and not published;
+  - a reaction that beats the send response is matched once the send returns; with no send in flight an unknown target is dropped at once;
+  - an unmatched reaction takes no place in a full queue and never gets the lost line;
+  - an outbox `reaction` envelope is discarded as malformed.
 - [ ] 2.7 Gate and core tests (approval-gate, agent-core deltas; agent-relay routing):
   - a pending Henk approval survives a relay message, and a relay-group message leaves a pending approval untouched;
   - an approval keyword in the relay group does not approve;
+  - a thumbs-up in the relay group approves nothing of Henk's, and is published to Pam;
   - a command in the relay group is text for Pam, plain text with no reset;
   - a relay-group message starts no turn;
   - relay traffic does not enter the queue.
@@ -95,6 +115,8 @@
   - a known-ref ack ends the period;
   - acked but silent for seven minutes;
   - a busy Pam is not called silent;
+  - an answer that overtakes its ack arms nothing (both arrival orders);
+  - an unacknowledged reaction starts the period too; an ack for a reaction sends no receipt, ends a period and does not arm the silence rule;
   - at most 500 references are held, oldest dropped;
   - no typing request is ever made for relay traffic.
 - [ ] 2.10 Three-line test (agent-relay "Henk speaks in the relay group only in three fixed lines"): Henk sends nothing else to the group over a recorded day of traffic, and nothing at all is sent while membership-paused.
@@ -104,6 +126,7 @@
   - a missing part closes the id after five seconds, with a later part recorded `late`;
   - a stale reply is not sent;
   - a duplicate of a fully sent id is acked again;
+  - the seen entry is on disk before the ack is published, and a crash before the ack does not resend: the replayed text is a duplicate and is acked;
   - a restart resumes from the cursor without resending, both from the persisted cursor and after a rejected one;
   - relay frames never reach the intake recorder;
   - a relay send does not interleave with a reply (real adapter lock, slow transport double).
@@ -113,15 +136,17 @@
   - a configured member who is missing from the group also pauses the relay;
   - the relay resumes by itself;
   - an unreadable member list holds outbound until stale;
-  - while paused, inbound is recorded `paused` and not published.
+  - while paused, inbound is recorded `paused` and not published;
+  - a membership change is seen with a full queue: the notice bypasses the queue, the next outbound part waits for a fresh read, and items already waiting are recorded `paused`.
 - [ ] 2.13 Guard tests (agent-relay "A runaway guard stops a flood from Pam"):
-  - the guard trips: 31 fresh `text` envelopes (parts) in 10 minutes, the first 30 sent, the alert states the count and the window and carries no text;
+  - the guard trips: 31 fresh `text` envelopes (parts) in 10 minutes, the first 30 sent, the 31st not sent, the alert states the limit and the window and carries no text;
   - the guard counts parts, not ids: 8 four-part messages trip it at the 31st part;
   - replayed and stale texts do not trip the guard;
   - a restart after a trip does not replay the flood.
 - [ ] 2.14 Direct path and replay tests: direct conversation works while ntfy is down, and with the guard tripped. Replay refuses a relay send.
 - [ ] 2.15 Audit v7 tests (audit-log deltas):
   - a relayed message is receipted without its text or timestamp, and has no `ts` field;
+  - a relayed reaction is receipted with kind `reaction` and the outbox id it names, and without its emoji or a byte length;
   - an outbound message is receipted at its send outcome;
   - a fixed line is receipted;
   - a forged envelope leaves no record;
@@ -148,7 +173,7 @@
   11. `tests/test_reaction_intake.py::test_only_target_author_number_binds_the_target`
   12. `tests/test_replay_isolation.py::test_the_null_channel_refuses_and_counts`
 
-  The fixtures use `groupId "g1"`, which must never equal the configured placeholder id.
+  The fixtures use `groupId "g1"`, which must never equal the configured placeholder id. For 8 to 10 the relay-configured case is: the owner's reaction on a Henk-sent message in the configured group becomes a relay reaction and still reaches neither the gate nor the core.
 - [ ] 2.18 **Existing tests that must pass untouched**, as proof that Henk's model never sees group text. No edits to these 16, and a diff of their bodies against `main` must be empty at review:
   1. `tests/test_acknowledgement_guards.py::test_the_owner_turn_carries_the_text_alone`
   2. `tests/test_acknowledgement_guards.py::test_the_channel_reference_is_never_audited_persisted_sent_or_put_in_a_turn`
@@ -166,7 +191,7 @@
   14. `tests/test_channel_adapter.py::test_proactive_send_reaches_owner_without_inbound`
   15. `tests/test_channel_adapter.py::test_long_proactive_message_split_in_order`
   16. `tests/test_replay_isolation.py::test_the_replay_imports_no_channel_intake_or_ntfy_module`
-- [ ] 2.19 Mutation-check the isolation tests: route a relay message into `core.submit`, log its text, write it into the audit record, and drop `repr=False`. Each mutation must turn 2.4 or 2.5 red. Revert them afterwards.
+- [ ] 2.19 Mutation-check the isolation tests: route a relay message into `core.submit`, log its text, write it into the audit record, and drop `repr=False`. Each mutation must turn 2.4 or 2.5 red. Do the same for reactions: hand a relay reaction to `gate.deliver_reaction`, log its emoji, publish a removed reaction, and publish a reaction whose target is not in the seen record. Each must turn 2.4, 2.5 or 2.6a red. Revert them afterwards.
 
 ## 3. Configuration and envelope
 
@@ -178,6 +203,7 @@
   - build, serialize (`ensure_ascii=False`), parse and type-check;
   - the canonical string with the topic;
   - HMAC with a constant-time compare;
+  - the three kinds, `reaction` allowed on `pam-inbox` only;
   - the discard causes and the per-day first-discard line.
 - [ ] 3.4 `henk/__main__.py`: pin the `websockets`, `httpx` and `httpcore` loggers to WARNING.
 
@@ -185,20 +211,23 @@
 
 - [ ] 4.1 `henk/channel/base.py`:
   - `RelayMessage(text, timestamp, channel_ref)` with `text` as `field(repr=False)`;
+  - `RelayReaction(emoji, timestamp, target_ref)` with `emoji` as `field(repr=False)`;
   - the content-free types `NotRelayable` and `RelayMembershipChanged`;
-  - `send_relay(text)` on `ChannelAdapter`, documented as relay-only with a fixed destination.
+  - `send_relay(text)` on `ChannelAdapter`, documented as relay-only with a fixed destination, returning the outcome and a sent reference.
 - [ ] 4.2 `henk/channel/signal.py`, in `_convert`:
   - a relay branch with `isinstance` guards on `groupInfo` and its fields, wrapped so any exception drops the item with a text-free log line;
   - for the configured group and the owner sender, the keys inspected are `dataMessage.message`, `dataMessage.attachments` (any entry, `text/x-signal-plain` included), `dataMessage.sticker`, `dataMessage.remoteDelete`, `editMessage`, and the update type on `groupInfo`. They yield `RelayMessage`, `NotRelayable` or `RelayMembershipChanged`;
   - a body over 1800 bytes is `NotRelayable`;
+  - a `reaction` from the owner in the configured group with `isRemove` false and `targetAuthorNumber` equal to Henk's account yields `RelayReaction`, its target reference minted by `_mint_sent_ref`; every other group reaction converts as today;
   - `send_relay` sends to the configured group under `_send_lock` with the normal retry path and no failure notice.
-- [ ] 4.3 `henk/app.py`: `Dispatcher.on_inbound` routes the three relay types to the relay as its first branch, through a bounded `asyncio.Queue` with `put_nowait`. A full queue records `lost`. The gate, the core and acknowledgement are never called for these types.
+- [ ] 4.3 `henk/app.py`: `Dispatcher.on_inbound` routes the four relay types to the relay as its first branch, through a bounded `asyncio.Queue` with `put_nowait`. A full queue records `lost`. `RelayMembershipChanged` does not take the queue: it marks the member read stale at once. A `RelayReaction` is looked up before admission. The gate, the core and acknowledgement are never called for these types.
 - [ ] 4.4 `henk/replay/harness.py`: the null channel refuses and counts `send_relay`.
 
 ## 5. Relay, audit and wiring
 
 - [ ] 5.1 `henk/relay/inbound.py`:
   - the publisher task: one envelope per message, retry with backoff, 20 messages and 10 minutes;
+  - a relay reaction whose target reference is in the seen record is published as a `reaction` envelope through the same queue; any other is dropped with an emoji-free log line;
   - `published`, `lost` and `not_relayed` records;
   - the not-passed line (once per 60 s) and the lost line (once per 10 minutes);
   - `lost` at graceful shutdown.
@@ -211,14 +240,15 @@
   - part collection with the 5 s wait and per-(`id`, `part`) dedup;
   - the 4-minute send-time stale check;
   - `send_relay`, then the inbox `ack` after all parts, and a re-ack for a fully sent duplicate;
-  - records, then the seen and cursor files.
+  - order: the seen entry on disk when sending ends, then the ack, then the record, then the cursor; the seen entry of a text keeps the sent reference of every part sent (references and ids only, 72 h);
+  - the reference lookup: filled in memory the moment `send_relay` returns, before the write and the ack publish; loaded from the seen record before the receive loop starts; reactions with an unknown target wait (at most 20) while a relay send is in flight and are looked up again when it returns.
 - [ ] 5.4 `henk/relay/membership.py`:
   - the member-list read via the bridge (endpoint per 7.5);
   - the startup group check with its alert;
   - the comparison of the actual members with the configured `members` plus Henk's own account;
   - the pause-both-ways state with its alert and self-resume;
   - unknown membership holds outbound.
-- [ ] 5.5 `henk/relay/guard.py`: count outbox `text` envelopes (parts) actually sent. Trip at more than the limit, send one alert stating the count and the window, and keep consuming as `paused` until restart.
+- [ ] 5.5 `henk/relay/guard.py`: count outbox `text` envelopes (parts) actually sent, checked before each part. The part that would exceed the limit is not sent and trips the guard; send one alert stating the limit and the window, and keep consuming as `paused` until restart.
 - [ ] 5.6 `henk/audit/`: `audit-record.v7.schema.json` with the `relay` record (`relay` name field, no inbound `ts`) and the writer. Confirm the previous image's `read_audit_records` and rehydration skip unknown record types; this backs the rollback claim.
 - [ ] 5.7 `henk/runtime.py` and `henk/app.py`: wire the relay tasks only when `group_id` is set and the startup check passes, handing them the SAME adapter instance. Relay task failures are reaped like the other background tasks.
 - [ ] 5.8 Run the full suite and lint as CI runs them, then `openspec validate pam-group-relay --strict`.
@@ -239,7 +269,7 @@ Run before the parts that depend on them, on scratch topics or the deployed brid
   - after deploy, send a test photo and confirm that no file appears on the `henk_signal-cli-config` volume;
   - confirm that the envelope still carries the attachment metadata.
 - [ ] 7.2 **UNVERIFIED** signal-cli writes no message text to its state volume. After relaying a canary, search the volume read-only for it. If it is found, the relay stays off and the design is revisited.
-- [ ] 7.3 **UNVERIFIED** The bridge's group recipient form for `/v2/send`, and that its response carries one timestamp. Confirm that a read receipt for a group message, addressed to the owner with the message timestamp, shows as read in the group.
+- [ ] 7.3 **UNVERIFIED** The bridge's group recipient form for `/v2/send`, and that its response carries one timestamp. Capture a raw reaction envelope from the group and confirm that its `targetSentTimestamp` equals that timestamp and that `targetAuthorNumber` is Henk's account (the reaction mapping rests on both). Confirm that a read receipt for a group message, addressed to the owner with the message timestamp, shows as read in the group.
 - [ ] 7.4 **UNVERIFIED** Signal long text: send about 2,500 characters from the phone to the group, then capture the raw bridge envelope's body length and its attachment list (`text/x-signal-plain`). The 1800-byte rule must reject it either way.
 - [ ] 7.5 **UNVERIFIED** The bridge endpoint that lists a group's members, and whether members come as numbers or as UUIDs. Map that form to `owner.id`, to the configured `members` and to Henk's account so the membership check compares like with like, and document the form `members` must use. Until then, the startup check keeps the relay off.
 - [ ] 7.6 **UNVERIFIED** ntfy behaviour, probed on a scratch topic on the vps:
@@ -265,16 +295,19 @@ Run before the parts that depend on them, on scratch topics or the deployed brid
   - reads the group id (the form that matches the envelope's `groupInfo.groupId`, per 7.5) from the bridge's group list.
 
   The value never goes into the repo or a chat log.
+- [ ] 8.4a Gate for 8.5 and 8.6: Pam's listener accepts, acks and deduplicates `reaction` envelopes, and Pam's test against the three-vector fixture passes with the SHA-256 recorded in the contract. A listener on the two-kind draft would discard every thumbs-up, and Henk would then say Pam is not answering.
 - [ ] 8.5 Owner enables Pam's listener on the workstation (Pam's change).
 - [ ] 8.6 Owner adds the `signal.relays` entry (`name: pam`, the real `group_id`, `members` omitted for the owner alone) to rp5's locally modified `config.yaml` **last**, using the backup-first recipe, verifies the loader reads it, restarts Henk, and confirms there is no startup alert.
 - [ ] 8.7 Live checks over Signal; record latencies in a notes file without any text:
   - the owner's text reaches Pam, turns read on her ack, and gets a reply;
   - with Pam stopped, the not-answering line appears once;
   - a photo gets the not-passed line;
-  - a reaction does nothing;
+  - a thumbs-up on one of Pam's messages reaches Pam (her log shows a reaction naming that message); a reaction on the owner's own message and a removed reaction reach nothing;
+  - after a Henk restart, a reaction on a Pam message sent before the restart still reaches Pam;
   - `yes` in the group with a Henk approval pending leaves it pending;
   - a non-owner test account in the group pauses the relay and raises the membership alert (optional, third account); with that account then listed in `members` and Henk restarted, the relay runs and that account's text is not passed to Pam;
-  - the canary is absent from the audit log, store and `docker logs henk-henk-1`.
+  - the canary is absent from the audit log, store and `docker logs henk-henk-1`;
+  - the deployed tailnet ACL equals the one in the homelab docs (no new grant), and a connection from the vps to rp5 on any Henk port is refused (secure-deployment "The relay leaves the ACL unchanged", "Nothing dials in with the relay enabled").
 
 ## 9. Docs
 

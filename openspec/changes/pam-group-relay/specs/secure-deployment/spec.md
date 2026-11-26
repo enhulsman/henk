@@ -43,8 +43,9 @@ no new Tailscale ACL egress grant, and no new volume or mount. It SHALL ride the
 `tag:henk` egress grant to vps:2586 already used by event intake and the handoff publisher:
 Henk publishes to `pam-inbox` and holds an outbound subscription to `pam-outbox`. The
 zero-inbound posture of `tag:henk` SHALL remain intact. The relay's outbox cursor and its
-record of seen envelope ids SHALL be files on the existing backed-up audit volume and SHALL
-hold no message text. Henk's relay requests SHALL go only to the configured ntfy base URL on
+record of seen envelope ids, which also holds the sent reference of each Pam message for
+72 hours, SHALL be files on the existing backed-up audit volume and SHALL hold no message
+text. Henk's relay requests SHALL go only to the configured ntfy base URL on
 vps:2586 over the tailnet, so relay text does not cross Cloudflare on Henk's side. The relay SHALL hold relayed text only in process memory.
 
 #### Scenario: The relay leaves the ACL unchanged
