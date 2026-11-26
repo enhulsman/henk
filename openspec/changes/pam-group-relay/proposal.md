@@ -77,7 +77,7 @@ Pick: the wording given there.
 
 **9. Reactions.** Pick: an emoji you put on one of Pam's messages goes to Pam. Henk passes it
 on without reading meaning into it; Pam decides what it means (in her approvals change, a
-thumbs-up on her approval message is your OK). It works for Pam's messages of the last
+thumbs-up on her confirmation message is your OK). It works for Pam's messages of the last
 72 hours. Taking a reaction back, and a reaction on anything else in the group, does nothing
 and gets no line. A reaction that could not be handed on gets the same lost line as a
 message. Alternative: pass only a thumbs-up.

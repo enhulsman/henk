@@ -493,7 +493,7 @@ signal:
 for Pam. Henk publishes one inbox `reaction` envelope: `text` is the emoji, `ref` is the
 outbox `id` of that message (contract, "`reaction`"). Henk does not look at which emoji it
 is. What it means is Pam's rule; in Pam's `signal-approvals` change a thumbs-up on her
-approval message is an OK.
+confirmation message is an OK.
 
 **How Henk knows which message.** A Signal reaction names its target by author and sent
 timestamp. `send_relay` returns the sent reference of each message it sends, minted by the
