@@ -41,6 +41,17 @@ signal:
   # monospace values). Off until the live crafted-value check; `false` sends the
   # unstyled `<<< >>>` form and is the rollback.
   styled_prompts: false
+  relays: [] # Absent or empty keeps the relay off. Real values belong on rp5.
+  # Example (replace relays: [] to enable):
+  # relays:
+  #   - name: pam
+  #     group_id: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+  #     members: # Omit to allow only the owner besides Henk.
+  #       - "+31600000000"
+  #     ack_timeout_seconds: 60
+  #     silence_minutes: 7
+  #     guard_max_envelopes: 30
+  #     guard_window_minutes: 10
 
 agent:
   model: "claude-sonnet-5"

@@ -81,6 +81,8 @@ def main() -> None:
         level=os.environ.get("HENK_LOG_LEVEL", "INFO"),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    for name in ("websockets", "httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
     config_path = os.environ.get("HENK_CONFIG", "config.yaml")
     logger.info("starting henk with config=%s", config_path)
     config = Config.load(config_path)

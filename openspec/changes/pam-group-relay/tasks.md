@@ -197,7 +197,7 @@
 
 - [ ] 3.1 `henk/config.py`:
   - a `signal.relays` list of entries (`name`, `group_id`, `members`, and optional `ack_timeout_seconds`, `silence_minutes`, `guard_max_envelopes`, `guard_window_minutes`), validated at load: at most one entry in this version, named `pam`, `members` defaulting to the owner and required to contain the owner, unknown keys refused, errors naming no identifier;
-  - `PAM_RELAY_HMAC_KEY` validated per the contract when `group_id` is set, and removed from `os.environ` in `build_runtime`.
+  - `PAM_RELAY_HMAC_KEY` validated per the contract when `group_id` is set, and removed from `os.environ` in `build_runtime` and in the replay entry point (`henk/replay/__main__.py`), which starts the SDK subprocess without `build_runtime`. The key is a plain field of `Secrets`; the two tests that pin the secret set (`tests/test_config_sessions.py::test_the_secret_set_is_unchanged`, `tests/test_config_triage.py::test_secrets_from_env_is_unchanged`) gain its name.
 - [ ] 3.2 `config.yaml`: `relays: []` with a commented example entry using placeholders only: `group_id` `AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=` and member `+31600000000`. `.env.example`: a `PAM_RELAY_HMAC_KEY=` line with a comment saying it is placed by `token-place` and is never on the vps.
 - [ ] 3.3 `henk/relay/envelope.py`: contract v1, implemented to `docs/relay-contract.md`:
   - build, serialize (`ensure_ascii=False`), parse and type-check;

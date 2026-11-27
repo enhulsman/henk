@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
@@ -387,6 +388,17 @@ class ReplayConfig:
 
 
 @dataclass(frozen=True)
+class RelayConfig:
+    name: str
+    group_id: str = field(repr=False)
+    members: tuple[str, ...] = field(repr=False)
+    ack_timeout_seconds: float = 60
+    silence_minutes: float = 7
+    guard_max_envelopes: int | float = 30
+    guard_window_minutes: float = 10
+
+
+@dataclass(frozen=True)
 class SignalConfig:
     bridge_url: str  # e.g. http://signal-cli-rest-api:8080 (compose-internal only)
     account: str  # Henk's dedicated Signal number
@@ -421,6 +433,7 @@ class SignalConfig:
     #: passes (task 7.2); ``false`` is also the rollback, and sends the unstyled
     #: delimiter form. Must be a real boolean, like ``acknowledge_owner``.
     styled_prompts: bool = False
+    relays: tuple[RelayConfig, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -816,6 +829,7 @@ class RemindersConfig:
 #: ``build_runtime`` removes it from ``os.environ`` once config has decoded it, so
 #: the SDK's CLI subprocess never inherits it.
 GOOGLE_CALENDAR_KEY_ENV = "GOOGLE_CALENDAR_SA_KEY_B64"
+PAM_RELAY_HMAC_KEY_ENV = "PAM_RELAY_HMAC_KEY"
 
 
 @dataclass(frozen=True)
@@ -830,6 +844,10 @@ class Secrets:
     #: from ``repr`` so printing the config can never print it (D1); the key
     #: object's own ``repr`` is redacted as well.
     google_calendar_key: ServiceAccountKey | None = field(default=None, repr=False)
+
+    #: The Pam relay's HMAC key, decoded, and ``None`` unless a relay is configured
+    #: (pam-group-relay task 3.1). Out of ``repr`` like the calendar key.
+    pam_relay_hmac_key: bytes | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(
@@ -856,6 +874,13 @@ def _calendar_key(env: Mapping[str, str]) -> ServiceAccountKey:
             "to the base64 of the henk service account's JSON key (task 8.3), or "
             "set calendar.enabled to false."
         ) from None
+
+
+def _relay_hmac_key(env: Mapping[str, str]) -> bytes:
+    key = env.get(PAM_RELAY_HMAC_KEY_ENV, "").strip()
+    if re.fullmatch(r"[0-9a-fA-F]{64}", key) is None:
+        raise ConfigError(f"{PAM_RELAY_HMAC_KEY_ENV} must be 64 hexadecimal characters")
+    return bytes.fromhex(key)
 
 
 @dataclass(frozen=True)
@@ -889,7 +914,13 @@ class Config:
         cls, path: str | Path, env: Mapping[str, str] | None = None
     ) -> "Config":
         env = os.environ if env is None else env
-        raw = yaml.safe_load(Path(path).read_text()) or {}
+        try:
+            raw = yaml.safe_load(Path(path).read_text()) or {}
+        except yaml.YAMLError as exc:
+            # PyYAML can quote source lines that contain relay identifiers.
+            mark = getattr(exc, "problem_mark", None)
+            location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+            raise ConfigError(f"invalid configuration YAML{location}") from None
         return cls.from_dict(raw, env)
 
     @classmethod
@@ -1102,9 +1133,14 @@ class Config:
             agent_sec, "thinking", AgentConfig.thinking, THINKING_MODES, "agent"
         )
 
+        owner_id = require_nonempty(owner_sec, "id", "owner")
+        relays = _relay_settings(signal_sec.get("relays", []), owner_id)
+        secrets = Secrets.from_env(env, calendar_enabled=calendar.enabled)
+        if relays:
+            secrets = dataclasses.replace(secrets, pam_relay_hmac_key=_relay_hmac_key(env))
         config = cls(
             owner=OwnerConfig(
-                id=require_nonempty(owner_sec, "id", "owner"),
+                id=owner_id,
                 timezone=_require_owner_timezone(owner_sec, reminders, calendar),
             ),
             agent=AgentConfig(
@@ -1187,6 +1223,7 @@ class Config:
                     signal_sec.get("styled_prompts", SignalConfig.styled_prompts),
                     "signal.styled_prompts",
                 ),
+                relays=relays,
             ),
             gatus=endpoint("gatus"),
             prometheus=endpoint("prometheus"),
@@ -1215,13 +1252,61 @@ class Config:
             calendar=calendar,
             triage_recording=triage_recording,
             replay=replay,
-            secrets=Secrets.from_env(env, calendar_enabled=calendar.enabled),
+            secrets=secrets,
         )
         # Post-assembly on purpose: the two values it relates deliberately live in
         # different sections (the interval describes the server, the deadline
         # describes Henk), so neither section's builder can see both.
         _validate_liveness_ordering(config)
         return config
+
+
+_RELAY_TIMING_FIELDS = (
+    "ack_timeout_seconds",
+    "silence_minutes",
+    "guard_max_envelopes",
+    "guard_window_minutes",
+)
+
+
+def _relay_settings(raw: Any, owner_id: str) -> tuple[RelayConfig, ...]:
+    if not isinstance(raw, list):
+        raise ConfigError("signal.relays must be a list")
+    if len(raw) > 1:
+        raise ConfigError("signal.relays allows at most one entry in this version")
+    if not raw:
+        return ()
+
+    (entry,) = raw
+    if not isinstance(entry, Mapping):
+        raise ConfigError("signal.relays entry must be a mapping")
+    if entry.keys() - {"name", "group_id", "members", *_RELAY_TIMING_FIELDS}:
+        raise ConfigError("signal.relays entry has an unknown key")
+    if entry.get("name") != "pam":
+        raise ConfigError("signal.relays entry name must be pam")
+
+    group_id = entry.get("group_id")
+    if not isinstance(group_id, str) or not group_id.strip():
+        raise ConfigError("signal.relays group_id must be a non-empty string")
+    members = entry.get("members", [owner_id])
+    if not isinstance(members, list) or any(
+        not isinstance(member, str) or not member.strip() for member in members
+    ):
+        raise ConfigError("signal.relays members must be a list of non-empty identities")
+    if owner_id not in members:
+        raise ConfigError("signal.relays members must include the owner")
+
+    timings = {}
+    for name in _RELAY_TIMING_FIELDS:
+        value = entry.get(name, getattr(RelayConfig, name))
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not 0 < value < math.inf
+        ):
+            raise ConfigError(f"signal.relays {name} must be a positive finite number")
+        timings[name] = value
+    return (RelayConfig("pam", group_id, tuple(members), **timings),)
 
 
 #: Each delivery setting and the coercion its value takes. A table rather than nine
