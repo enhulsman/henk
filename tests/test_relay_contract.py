@@ -1,0 +1,304 @@
+"""Known-answer and receipt checks for relay contract v1."""
+
+import hmac
+import json
+import logging
+from datetime import date
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+
+
+VECTOR = json.loads(
+    (Path(__file__).parent / "fixtures" / "relay_vector_v1.json").read_text(encoding="utf-8")
+)
+KEY = bytes.fromhex(VECTOR["key_hex"])
+TEXT, ACK, REACTION = VECTOR["vectors"]
+INBOX, OUTBOX = "pam-inbox", "pam-outbox"
+NOW = TEXT["envelope"]["ts"]
+MAX_AGE_MS = 72 * 60 * 60 * 1000
+MAX_FUTURE_MS = 300 * 1000
+CANARY = "private relay text ☕"
+
+
+def _relay():
+    # Import during each test so the pre-implementation run exercises every case.
+    from henk.relay import envelope
+
+    return envelope
+
+
+def _wire(vector=TEXT, **fields):
+    return {**vector["envelope"], "mac": vector["mac"], **fields}
+
+
+def _body(wire):
+    return json.dumps(wire, ensure_ascii=False, separators=(",", ":"))
+
+
+def _signed_body(vector=TEXT, *, topic=None, **changes):
+    """Sign a wire fixture independently, including cases the builder must refuse."""
+    topic = vector["topic"] if topic is None else topic
+    wire = _wire(vector, **changes)
+    signed = (
+        "{v}|{topic}|{id}|{ts}|{kind}|{ref}|{part[0]},{part[1]}|{text}"
+        .format(topic=topic, **wire)
+        .encode("utf-8")
+    )
+    wire["mac"] = hmac.new(KEY, signed, "sha256").hexdigest()
+    return _body(wire)
+
+
+def _discard(relay, body, cause, *, topic=OUTBOX, now_ms=NOW):
+    with pytest.raises(relay.EnvelopeError) as caught:
+        relay.parse_envelope(topic, KEY, body, now_ms=now_ms)
+    assert caught.value.cause == cause
+    assert str(caught.value) == cause
+
+
+@pytest.mark.parametrize("vector", VECTOR["vectors"], ids=["text", "ack", "reaction"])
+def test_shared_known_answer_vector(vector):
+    relay = _relay()
+    topic = vector["topic"]
+    fields = vector["envelope"]
+    envelope = relay.build_envelope(
+        topic, relay.parse_key(VECTOR["key_hex"]), message_id=fields["id"],
+        ts=fields["ts"], kind=fields["kind"], text=fields["text"], ref=fields["ref"],
+        part=tuple(fields["part"]),
+    )
+
+    assert relay.canonical_string(topic, envelope) == vector["canonical"]
+    assert envelope.mac == vector["mac"]
+    body = relay.serialize_envelope(envelope)
+    assert json.loads(body) == _wire(vector)
+    assert fields["text"] in body
+    assert relay.parse_envelope(topic, KEY, body.encode("utf-8"), now_ms=NOW) == envelope
+
+
+def test_builder_mints_a_fresh_canonical_uuid_and_keeps_utf8():
+    relay = _relay()
+    text = "👍" * 450
+    first = relay.build_envelope(INBOX, KEY, ts=NOW, kind="text", text=text)
+    second = relay.build_envelope(INBOX, KEY, ts=NOW, kind="text", text=text)
+    for envelope in (first, second):
+        parsed_id = UUID(envelope.id)
+        assert parsed_id.version == 4
+        assert str(parsed_id) == envelope.id
+        body = relay.serialize_envelope(envelope)
+        assert text in body
+        assert len(body.encode("utf-8")) <= 3000
+        assert relay.parse_envelope(INBOX, KEY, body, now_ms=NOW) == envelope
+    assert first.id != second.id
+
+
+def test_builder_refuses_an_oversized_serialized_body():
+    relay = _relay()
+    with pytest.raises(relay.EnvelopeError, match="^malformed$"):
+        relay.build_envelope(INBOX, KEY, ts=NOW, kind="text", text='"' * 1800)
+
+
+def test_key_accepts_uppercase_and_surrounding_whitespace():
+    relay = _relay()
+    assert relay.parse_key("  " + VECTOR["key_hex"].upper() + "\n") == KEY
+
+
+@pytest.mark.parametrize("key", ["", "a" * 63, "b" * 65, "z" * 64, "a " + "a" * 62])
+def test_bad_key_is_refused_without_echoing_it(key):
+    relay = _relay()
+    with pytest.raises(ValueError) as caught:
+        relay.parse_key(key)
+    assert str(caught.value) == "invalid relay key"
+
+
+@pytest.mark.parametrize("vector", [ACK, REACTION], ids=["ack", "reaction"])
+def test_moving_authentic_inbox_envelope_to_outbox_fails_mac(vector):
+    relay = _relay()
+    _discard(relay, _body(_wire(vector)), "bad MAC")
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"v": True}, {"v": 1.0}, {"v": "1"},
+        {"ts": True}, {"ts": float(NOW)}, {"ts": str(NOW)},
+        {"part": [True, 2]}, {"part": [1.0, 2]}, {"part": ["1", 2]},
+        {"part": [1, True]}, {"part": [1, 2.0]}, {"part": [1, "2"]},
+    ],
+)
+def test_integer_fields_reject_bool_float_and_string(fields):
+    relay = _relay()
+    _discard(relay, _body(_wire(**fields)), "malformed")
+
+
+@pytest.mark.parametrize("field", tuple(_wire()))
+def test_missing_required_field_is_malformed(field):
+    relay = _relay()
+    wire = _wire()
+    del wire[field]
+    _discard(relay, _body(wire), "malformed")
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"v": 2}, {"ts": -1}, {"id": 1}, {"id": "not-a-uuid"},
+        {"id": "00000000-0000-4000-8000-00000000000A"},
+        {"id": "00000000-0000-1000-8000-000000000001"},
+        {"kind": "unknown"}, {"kind": []}, {"text": None}, {"ref": {}},
+        {"part": [1]}, {"part": "1,2"}, {"mac": 123},
+    ],
+)
+def test_invalid_field_shapes_are_malformed(fields):
+    relay = _relay()
+    _discard(relay, _body(_wire(**fields)), "malformed")
+
+
+@pytest.mark.parametrize("body", [b"\xff", "[]", "null", '{"text":'])
+def test_invalid_utf8_json_or_root_is_malformed(body):
+    relay = _relay()
+    _discard(relay, body, "malformed")
+
+
+@pytest.mark.parametrize(
+    ("topic", "changes"),
+    [
+        (OUTBOX, {"part": [5, 5]}),
+        (OUTBOX, {"part": [2, 1]}),
+        (OUTBOX, {"part": [0, 1]}),
+        (OUTBOX, {"text": "é" * 900 + "!"}),
+        (INBOX, {"text": "é" * 900 + "!", "part": [1, 1]}),
+        (OUTBOX, {"text": ""}),
+        (OUTBOX, {"ref": TEXT["envelope"]["id"]}),
+        (INBOX, {"part": [1, 2]}),
+    ],
+)
+def test_authenticated_text_must_fit_its_topic_and_part_rules(topic, changes):
+    relay = _relay()
+    _discard(relay, _signed_body(topic=topic, **changes), "malformed", topic=topic)
+
+
+@pytest.mark.parametrize(
+    ("vector", "topic", "changes"),
+    [
+        (ACK, INBOX, {"text": "nonempty"}),
+        (ACK, OUTBOX, {"ref": ""}),
+        (ACK, INBOX, {"part": [1, 2]}),
+        (REACTION, OUTBOX, {}),
+        (REACTION, INBOX, {"text": ""}),
+        (REACTION, INBOX, {"text": "👍🏽" * 9}),
+        (REACTION, INBOX, {"ref": "not-a-uuid"}),
+        (REACTION, INBOX, {"part": [2, 2]}),
+    ],
+    ids=[
+        "ack-text", "ack-ref", "ack-part", "outbox-reaction",
+        "empty-reaction", "long-reaction", "reaction-ref", "reaction-part",
+    ],
+)
+def test_ack_and_reaction_rules_apply_to_authenticated_envelopes(vector, topic, changes):
+    relay = _relay()
+    _discard(relay, _signed_body(vector, topic=topic, **changes), "malformed", topic=topic)
+
+
+def test_reaction_mac_covers_unmodified_emoji():
+    relay = _relay()
+    _discard(relay, _body(_wire(REACTION, text="👍")), "bad MAC", topic=INBOX)
+
+
+def test_body_limit_is_inclusive_and_counts_unknown_fields_in_utf8_bytes():
+    relay = _relay()
+    wire = _wire(padding="")
+    wire["padding"] = "é" * ((3000 - len(_body(wire).encode("utf-8"))) // 2)
+    wire["padding"] += "x" * (3000 - len(_body(wire).encode("utf-8")))
+    at_limit = _body(wire)
+    assert len(at_limit.encode("utf-8")) == 3000
+    assert relay.parse_envelope(OUTBOX, KEY, at_limit, now_ms=NOW).mac == TEXT["mac"]
+
+    wire["padding"] += "!"
+    _discard(relay, _body(wire), "malformed")
+
+
+def test_unknown_fields_are_ignored_and_unsigned():
+    relay = _relay()
+    expected = relay.parse_envelope(OUTBOX, KEY, _body(_wire()), now_ms=NOW)
+    for extra_topic in (INBOX, OUTBOX):
+        body = _body(_wire(topic=extra_topic, extra={"text": CANARY}))
+        parsed = relay.parse_envelope(OUTBOX, KEY, body, now_ms=NOW)
+        assert parsed == expected
+        assert json.loads(relay.serialize_envelope(parsed)) == _wire()
+
+
+@pytest.mark.parametrize("mac", [TEXT["mac"].upper(), "0" * 64, "0" * 63, "ø" * 64])
+def test_bad_mac_is_classified_separately(mac):
+    relay = _relay()
+    _discard(relay, _body(_wire(mac=mac)), "bad MAC")
+
+
+def test_tampered_text_fails_mac_without_echoing_text(caplog):
+    relay = _relay()
+    _discard(relay, _body(_wire(text=CANARY)), "bad MAC")
+    assert CANARY not in caplog.text
+
+
+@pytest.mark.parametrize("delta", [-MAX_AGE_MS - 1, MAX_FUTURE_MS + 1])
+def test_authenticated_timestamp_beyond_window_is_clock(delta):
+    relay = _relay()
+    _discard(relay, _signed_body(ts=NOW + delta), "clock")
+
+
+@pytest.mark.parametrize("delta", [-MAX_AGE_MS, MAX_FUTURE_MS])
+def test_clock_window_includes_endpoints(delta):
+    relay = _relay()
+    result = relay.parse_envelope(OUTBOX, KEY, _signed_body(ts=NOW + delta), now_ms=NOW)
+    assert result.ts == NOW + delta
+
+
+def test_discard_precedence_applies_mac_then_clock_then_topic_rules():
+    relay = _relay()
+    stale_now = NOW + MAX_AGE_MS + 1
+    _discard(relay, _body(_wire(REACTION, v=True)), "malformed", now_ms=stale_now)
+    _discard(relay, _body(_wire(REACTION)), "bad MAC", now_ms=stale_now)
+    _discard(relay, _signed_body(REACTION, topic=OUTBOX), "clock", now_ms=stale_now)
+
+
+async def test_first_discard_of_each_cause_per_day_notifies_and_all_are_logged(
+    caplog, monkeypatch, tmp_path,
+):
+    relay = _relay()
+    monkeypatch.chdir(tmp_path)
+    caplog.set_level(logging.INFO, logger="henk.relay.envelope")
+    lines = []
+
+    async def notify(line):
+        lines.append(line)
+
+    receiver = relay.EnvelopeReceiver(KEY, notify)
+    bodies = [
+        _body(_wire(text=CANARY)),
+        _signed_body(text=CANARY, ts=NOW - MAX_AGE_MS - 1),
+        _body(_wire(text=CANARY, v=True)),
+    ]
+    expected = [
+        "Henk discarded a Pam relay message: the two keys differ or a message was altered.",
+        "Henk discarded a Pam relay message: it was dated in the future or too old; "
+        "check the clocks on rp5 and the workstation.",
+        "Henk discarded a Pam relay message: it was not in the relay format.",
+    ]
+    first_day = date(2026, 1, 1)
+    next_day = date(2026, 1, 2)
+    for day, expected_line_count in [(first_day, 3), (first_day, 3), (next_day, 6)]:
+        for body in bodies:
+            assert await receiver.receive(OUTBOX, body, now_ms=NOW, day=day) is None
+        assert len(lines) == expected_line_count
+
+    assert lines == expected * 2
+    logs = [r.getMessage() for r in caplog.records if r.name == "henk.relay.envelope"]
+    assert len(logs) == 9
+    for cause in ("bad MAC", "clock", "malformed"):
+        assert sum(cause in message for message in logs) == 3
+    assert CANARY not in caplog.text
+    assert list(tmp_path.iterdir()) == []
+
+    received = await receiver.receive(OUTBOX, _body(_wire()), now_ms=NOW, day=next_day)
+    assert received.text == TEXT["envelope"]["text"]
+    assert lines == expected * 2
