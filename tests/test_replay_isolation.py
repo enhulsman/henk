@@ -261,13 +261,18 @@ async def test_a_mutating_stub_never_executes_even_past_the_gate(tmp_path):
     assert not result.ok and "not executed in replay" in result.error
 
 
-async def test_the_null_channel_refuses_and_counts():
+async def test_the_null_channel_refuses_and_counts(monkeypatch):
     channel = harness.NullChannel()
     with pytest.raises(harness.ReplayIsolationError):
         await channel.send("approve?")
     with pytest.raises(harness.ReplayIsolationError):
         await channel.send_proactive("hello")
     assert len(channel.attempts) == 2
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", _Forbidden("a live HTTP request"))
+    with pytest.raises(harness.ReplayIsolationError):
+        await channel.send_relay("relay text")
+    assert channel.attempts == ["send", "send_proactive", "send_relay"]
 
 
 async def test_the_null_channel_refuses_and_counts_an_approval_prompt():

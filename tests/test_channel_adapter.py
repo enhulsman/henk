@@ -18,6 +18,7 @@ from henk.channel.signal import (
     SignalBridgeError,
 )
 from tests.conftest import FakeBridge, inbound
+from tests.test_relay_adapter import assert_relay_type, first_item, group_text, relay_adapter
 
 OWNER = "+31600000000"
 
@@ -44,6 +45,11 @@ def test_group_message_ignored_and_logged(caplog):
         allowed = allow.allows(inbound("hi", sender=OWNER, is_group=True))
     assert allowed is False
     assert any("group" in r.message for r in caplog.records)
+
+    adapter = relay_adapter(FakeBridge(), owner=OWNER)
+    item = adapter._convert(group_text("hi", sender=OWNER))
+    assert_relay_type(item, "RelayMessage")
+    assert item.text == "hi"
 
 
 def test_empty_sender_never_matches_owner():
@@ -83,6 +89,11 @@ async def test_inbound_message_converted():
     assert msgs[0].text == "hello"
     assert msgs[0].sender == "uuid-1"
     assert msgs[0].is_group is False
+
+    bridge = FakeBridge([group_text("hello", sender=OWNER)], hold_open=True)
+    item = await first_item(relay_adapter(bridge, owner=OWNER))
+    assert_relay_type(item, "RelayMessage")
+    assert item.text == "hello"
 
 
 async def test_non_data_envelope_skipped():
@@ -217,6 +228,7 @@ SEND_OPERATIONS = {
     "send_proactive": ["text", "failure_notice"],
     "send_prompt": ["prompt"],
     "edit_prompt": ["ref", "outcome"],
+    "send_relay": ["text"],
 }
 
 
@@ -297,8 +309,11 @@ CONFIG_MODULE = Path("henk/config.py")
 #: list lacked. Not ``typing``: it matches every ``from typing import``.
 WIRE_FORMAT_TOKENS = [
     "dataMessage",
+    "editMessage",
     "sourceUuid",
     "groupInfo",
+    "groupId",
+    "remoteDelete",
     "receiptMessage",
     "receipt_type",
     "typing-indicator",
@@ -330,6 +345,8 @@ MUST_SCAN = [
     Path("henk/gate/approval.py"),
     Path("henk/channel/base.py"),
     Path("henk/channel/allowlist.py"),
+    Path("henk/relay/__init__.py"),
+    Path("henk/relay/envelope.py"),
 ]
 
 
