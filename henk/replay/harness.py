@@ -114,6 +114,10 @@ class NullChannel:
         self.attempts.append("send_proactive")
         raise ReplayIsolationError("a replay sends nothing over the channel")
 
+    async def send_relay(self, text: str) -> Any:
+        self.attempts.append("send_relay")
+        raise ReplayIsolationError("a replay sends nothing over the channel")
+
     async def send_prompt(self, prompt: Any) -> Any:
         self.attempts.append("send_prompt")
         raise ReplayIsolationError("a replay sends nothing over the channel")

@@ -7,7 +7,7 @@ encapsulation is asserted by the channel-adapter contract tests.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import AsyncIterator, Protocol, runtime_checkable
 
@@ -135,12 +135,43 @@ class InboundReaction:
     is_group: bool = False
 
 
+@dataclass(frozen=True)
+class RelayMessage:
+    """Owner text for the relay, with its millisecond timestamp and receipt reference."""
+
+    text: str = field(repr=False)
+    timestamp: int
+    channel_ref: str | None
+
+
+@dataclass(frozen=True)
+class RelayReaction:
+    """A set reaction for the relay, naming its target by an opaque sent reference."""
+
+    emoji: str = field(repr=False)
+    timestamp: int
+    target_ref: str
+
+
+@dataclass(frozen=True)
+class NotRelayable:
+    """An owner item in the relay conversation that cannot be relayed."""
+
+
+@dataclass(frozen=True)
+class RelayMembershipChanged:
+    """A group update that invalidates the relay's membership check."""
+
+
 @runtime_checkable
 class ChannelAdapter(Protocol):
     """The only surface the agent core sees. Any messenger implements this."""
 
-    async def messages(self) -> AsyncIterator[InboundMessage | InboundReaction]:
-        """Yield inbound messages and reactions as they arrive.
+    async def messages(self) -> AsyncIterator[
+        InboundMessage | InboundReaction | RelayMessage | RelayReaction
+        | NotRelayable | RelayMembershipChanged
+    ]:
+        """Yield inbound messages, reactions and relay items as they arrive.
 
         Must not raise on transport errors. A reaction is never yielded as a
         message (approval-reactions D3).
@@ -155,6 +186,14 @@ class ChannelAdapter(Protocol):
         existed. On a non-delivered outcome the adapter emits its own standing
         failure notice — this is the reply path, so the adapter knows what was
         being sent.
+        """
+        ...
+
+    async def send_relay(self, text: str) -> tuple[SendOutcome, str | None]:
+        """Send text for the relay only, to its fixed configured destination.
+
+        Return the delivery outcome and the last sent chunk's opaque reference,
+        if the channel reported one. Send without a failure notice.
         """
         ...
 

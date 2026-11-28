@@ -15,18 +15,26 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import AsyncIterator, Awaitable, Callable, Optional, Protocol, TypeVar
+from typing import TYPE_CHECKING, AsyncIterator, Awaitable, Callable, Protocol, TypeVar
 
 from henk.channel.base import (
     DEFAULT_SAFE_LENGTH,
     ApprovalPrompt,
     InboundMessage,
     InboundReaction,
+    NotRelayable,
     PromptOutcome,
     PromptSent,
+    RelayMembershipChanged,
+    RelayMessage,
+    RelayReaction,
     SendOutcome,
     split_message,
 )
+from henk.relay.envelope import MAX_TEXT_BYTES
+
+if TYPE_CHECKING:
+    from henk.config import RelayConfig
 
 logger = logging.getLogger("henk.channel.signal")
 
@@ -139,6 +147,7 @@ class SignalAdapter:
         max_send_attempts: int = 3,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         styled_prompts: bool = False,
+        relay: RelayConfig | None = None,
     ) -> None:
         self._bridge = bridge
         #: Prompts and their edits in styled text (approval-reactions D5). Fixed for
@@ -148,6 +157,7 @@ class SignalAdapter:
         self._styled_prompts = styled_prompts
         self._account = account
         self._owner = owner
+        self._relay = relay
         self._safe_length = safe_length
         self._backoff_base = backoff_base
         self._max_backoff = max_backoff
@@ -174,8 +184,11 @@ class SignalAdapter:
         #: D2): an edit is a send, and must not land inside another message's chunks.
         self._send_lock = asyncio.Lock()
 
-    async def messages(self) -> AsyncIterator[InboundMessage | InboundReaction]:
-        """Yield inbound messages and reactions, reconnecting with backoff on errors.
+    async def messages(self) -> AsyncIterator[
+        InboundMessage | InboundReaction | RelayMessage | RelayReaction
+        | NotRelayable | RelayMembershipChanged
+    ]:
+        """Yield inbound items, reconnecting with backoff on transport errors.
 
         A transport failure never propagates: it is logged, the adapter backs
         off, and the receive loop restarts. The agent process stays alive.
@@ -207,17 +220,40 @@ class SignalAdapter:
 
     async def send(self, text: str) -> SendOutcome:
         """Reply path: the adapter's own standing notice describes a failure."""
-        return await self._send_serialized(
+        outcome, _ = await self._send_serialized(
             lambda: self._send_message(text, failure_notice=REPLY_FAILURE_NOTICE)
         )
+        return outcome
 
     async def send_proactive(
         self, text: str, *, failure_notice: str | None = None
     ) -> SendOutcome:
         """Agent-initiated path: the caller owns the owner-facing notice."""
-        return await self._send_serialized(
+        outcome, _ = await self._send_serialized(
             lambda: self._send_message(text, failure_notice=failure_notice)
         )
+        return outcome
+
+    async def send_relay(self, text: str) -> tuple[SendOutcome, str | None]:
+        """Send to the configured relay group without a failure notice.
+
+        If split, the reference names the last successfully sent chunk, when
+        the bridge provides its timestamp. With no relay, no send is attempted.
+        """
+        relay = self._relay
+        if relay is None or not isinstance(relay.group_id, str) or not relay.group_id.strip():
+            return SendOutcome.FAILED, None
+        try:
+            outcome, timestamp = await self._send_serialized(
+                lambda: self._send_message(text, failure_notice=None, to_relay=True)
+            )
+        except UnicodeEncodeError:
+            logger.warning("relay send rejected invalid UTF-8")
+            return SendOutcome.FAILED, None
+        try:
+            return outcome, _mint_sent_ref(timestamp)
+        except ValueError:
+            return outcome, None
 
     async def _send_serialized(self, sequence: Callable[[], Awaitable[_T]]) -> _T:
         """Run one whole send sequence under the send mutex (design D3).
@@ -233,9 +269,9 @@ class SignalAdapter:
             return await sequence()
 
     async def _send_message(
-        self, text: str, *, failure_notice: str | None
-    ) -> SendOutcome:
-        """The one send sequence both message operations share (design D3).
+        self, text: str, *, failure_notice: str | None, to_relay: bool = False
+    ) -> tuple[SendOutcome, int | None]:
+        """The shared message sequence returns the outcome and last sent timestamp.
 
         Shared rather than one wrapper calling the other: re-entering the other
         operation would deadlock outright once a send mutex exists, and the notice
@@ -246,9 +282,11 @@ class SignalAdapter:
         if not chunks:
             # No chunk was attempted, so nothing was delivered — and no notice:
             # a banner claiming a delivery failure here would be false.
-            return SendOutcome.FAILED
+            return SendOutcome.FAILED, None
+        last_timestamp = None
         for index, chunk in enumerate(chunks):
-            if not await self._send_chunk(chunk):
+            delivered, timestamp = await self._send_with_retry(chunk, to_relay=to_relay)
+            if not delivered:
                 # A chunk failed permanently. Do NOT silently truncate: stop
                 # (later chunks would arrive out of order) and tell the owner the
                 # message was cut off, if this path has a notice to give.
@@ -267,25 +305,23 @@ class SignalAdapter:
                     # never alters what this send reports. It is sent while the
                     # lock is still held, which is what "within the same
                     # serialized sequence" means.
-                    await self._send_chunk(failure_notice, attempts=1)
+                    await self._send_with_retry(failure_notice, attempts=1)
                 # The condition is "not delivered, having attempted a chunk" —
                 # not "partial". A wholly-failed single-chunk send is the most
                 # common failure shape, and a partial-only condition would drop
                 # the notice exactly there.
-                return SendOutcome.PARTIAL if index else SendOutcome.FAILED
-        return SendOutcome.DELIVERED
-
-    async def _send_chunk(self, chunk: str, *, attempts: int | None = None) -> bool:
-        """Send one chunk with backoff. Returns True if delivered, False if given up.
-
-        ``attempts`` overrides the configured retry budget (the failure notice
-        gets exactly one try).
-        """
-        delivered, _ = await self._send_with_retry(chunk, attempts=attempts)
-        return delivered
+                outcome = SendOutcome.PARTIAL if index else SendOutcome.FAILED
+                return outcome, last_timestamp
+            last_timestamp = timestamp
+        return SendOutcome.DELIVERED, last_timestamp
 
     async def _send_with_retry(
-        self, text: str, *, attempts: int | None = None, styled: bool = False
+        self,
+        text: str,
+        *,
+        attempts: int | None = None,
+        styled: bool = False,
+        to_relay: bool = False,
     ) -> tuple[bool, int | None]:
         """Send one message with backoff: ``(delivered, the bridge's timestamp)``.
 
@@ -294,21 +330,26 @@ class SignalAdapter:
         what it was before styling existed.
         """
         budget = self._max_send_attempts if attempts is None else attempts
+        # A flag, never a recipient: the only two destinations this adapter can
+        # name are the owner and the configured relay group. A relay send's bridge
+        # error is not logged in detail, because it can echo the text.
+        recipient = self._relay.group_id if to_relay else self._owner
         extra = {"styled": True} if styled else {}
         attempt = 0
         while True:
             try:
-                returned = await self._bridge.send(self._owner, text, **extra)
+                returned = await self._bridge.send(recipient, text, **extra)
                 return True, returned
             except SignalBridgeError as exc:
+                detail = "bridge error" if to_relay else exc
                 attempt += 1
                 if attempt >= budget:
-                    logger.error("giving up sending after %d attempts: %s", attempt, exc)
+                    logger.error("giving up sending after %d attempts: %s", attempt, detail)
                     return False, None
                 delay = min(
                     self._backoff_base * (2 ** (attempt - 1)), self._max_backoff
                 )
-                logger.warning("signal send failed (%s); retry in %.1fs", exc, delay)
+                logger.warning("signal send failed (%s); retry in %.1fs", detail, delay)
                 await self._sleep(delay)
 
     # --- Approval prompts (approval-reactions D2, D5) ---------------------------
@@ -398,15 +439,96 @@ class SignalAdapter:
 
     def _convert(
         self, envelope: dict
-    ) -> Optional[InboundMessage | InboundReaction]:
+    ) -> (
+        InboundMessage | InboundReaction | RelayMessage | RelayReaction
+        | NotRelayable | RelayMembershipChanged | None
+    ):
         """Convert a signal-cli-rest-api envelope to a channel-neutral item.
 
-        Returns ``None`` for envelopes that are neither user text nor a reaction
-        (receipts, typing indicators, empty data messages). A reaction envelope
-        carries a null ``message`` and becomes an ``InboundReaction``, never an
-        ``InboundMessage`` (approval-reactions D3).
+        With a relay configured, check the group before ordinary inbound
+        conversion. A malformed item must leave the receive loop running.
         """
-        env = envelope.get("envelope", envelope)
+        if self._relay is None:
+            return self._convert_inbound(envelope.get("envelope", envelope))
+        try:
+            env = envelope.get("envelope", envelope)
+            relay_item = self._convert_relay(env, self._relay.group_id)
+            if relay_item is not None:
+                return relay_item
+            return self._convert_inbound(env)
+        except Exception:  # noqa: BLE001 - drop just this item without logging its content
+            logger.warning("dropped malformed Signal envelope")
+            return None
+
+    def _convert_relay(
+        self, env: dict, group_id: str
+    ) -> RelayMessage | RelayReaction | NotRelayable | RelayMembershipChanged | None:
+        """Return a relay item, or leave ordinary conversion to the caller."""
+        if not isinstance(env, dict):
+            raise ValueError("invalid envelope")
+        data = env.get("dataMessage")
+        edit = env.get("editMessage")
+        if data is None and isinstance(edit, dict):
+            data = edit.get("dataMessage")
+        if not isinstance(data, dict):
+            sync = env.get("syncMessage")
+            sent = sync.get("sentMessage") if isinstance(sync, dict) else None
+            if isinstance(sent, dict) and _group_info(sent).get("groupId") == group_id:
+                logger.info("dropped relay group sync copy")
+            return None
+
+        group = _group_info(data)
+        if group.get("groupId") != group_id:
+            return None
+        update_type = group.get("type")
+        if isinstance(update_type, str) and update_type == "UPDATE":
+            return RelayMembershipChanged()
+        sender = env.get("sourceUuid") or env.get("source")
+        if not isinstance(sender, str) or not sender or sender != self._owner:
+            return None
+        if edit is not None:
+            return NotRelayable()
+        reaction = data.get("reaction")
+        if reaction is not None:
+            if not isinstance(reaction, dict):
+                raise ValueError("invalid reaction")
+            return self._convert_relay_reaction(env, data, reaction)
+
+        body = data.get("message")
+        attachments = data.get("attachments")
+        if (
+            (attachments is not None and not isinstance(attachments, list))
+            or attachments
+            or data.get("sticker") is not None
+            or data.get("remoteDelete") is not None
+            or not isinstance(body, str)
+            or not body
+            or len(body.encode("utf-8")) > MAX_TEXT_BYTES
+        ):
+            return NotRelayable()
+        timestamp = _relay_timestamp(env, data)
+        return RelayMessage(body, timestamp, _mint_channel_ref(timestamp))
+
+    def _convert_relay_reaction(
+        self, env: dict, data: dict, reaction: dict
+    ) -> RelayReaction | None:
+        author = reaction.get("targetAuthorNumber")
+        emoji = reaction.get("emoji")
+        if (
+            reaction.get("isRemove") is not False
+            or not isinstance(author, str)
+            or author != self._account
+            or not isinstance(emoji, str)
+            or not emoji
+        ):
+            return None
+        target_ref = _mint_sent_ref(reaction.get("targetSentTimestamp"))
+        timestamp = _relay_timestamp(env, data)
+        if target_ref is None or not timestamp:
+            return None
+        return RelayReaction(emoji, timestamp, target_ref)
+
+    def _convert_inbound(self, env: dict) -> InboundMessage | InboundReaction | None:
         data = env.get("dataMessage")
         if not isinstance(data, dict):
             return None
@@ -462,6 +584,26 @@ class SignalAdapter:
             removed=reaction.get("isRemove") is True,
             is_group=data.get("groupInfo") is not None,
         )
+
+
+def _group_info(data: dict) -> dict:
+    if "groupInfo" not in data:
+        return {}
+    group = data["groupInfo"]
+    if not isinstance(group, dict) or not isinstance(group.get("groupId"), str):
+        raise ValueError("invalid group information")
+    return group
+
+
+def _relay_timestamp(env: dict, data: dict) -> int:
+    timestamp = data.get("timestamp")
+    if timestamp is None or (type(timestamp) is int and timestamp == 0):
+        timestamp = env.get("timestamp")
+    if timestamp is None:
+        return 0
+    if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp < 0:
+        raise ValueError("invalid relay timestamp")
+    return timestamp
 
 
 def _mint_channel_ref(raw_ts: object) -> str | None:
