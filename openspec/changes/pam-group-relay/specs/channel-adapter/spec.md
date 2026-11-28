@@ -74,7 +74,7 @@ The relay routing decision (agent-relay spec) SHALL be made inside the Signal ad
 
 #### Scenario: A removed reaction in the relay group is no relay reaction
 - **WHEN** signal-cli-rest-api reports that the owner removed that thumbs-up
-- **THEN** the adapter yields no relay reaction and no inbound reaction for it
+- **THEN** the adapter yields no relay reaction, and the removal is dropped exactly as any other group reaction is: the allowlist refuses it with its text-free log line, and it reaches neither the approval gate nor the agent core
 
 #### Scenario: Malformed group data drops one item and the loop continues
 - **WHEN** an envelope arrives whose `groupInfo` is a string, a list or null, followed by an owner direct message
