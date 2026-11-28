@@ -1,0 +1,306 @@
+"""Dispatcher tests for relay routing and bounded admission."""
+
+import asyncio
+import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from henk.agent.commands import OwnerCommands
+from henk.app import App, Dispatcher
+from henk.audit import AuditLog, RelayReceipts, read_audit_records
+from henk.channel.allowlist import AllowlistFilter
+from henk.channel.base import (
+    NotRelayable,
+    RelayMembershipChanged,
+    RelayMessage,
+    RelayReaction,
+)
+from tests.test_app import OWNER, ScriptedSession, _cancel, _msg, _until, _wire
+
+BOUND = 2.0
+QUEUE_LIMIT = 20
+GROUP_TEXT = "relay text canary"
+SIGNAL_REF = "1700000000001"
+OUTBOX_ID = "00000000-0000-4000-8000-000000000001"
+THUMBS_UP = "\U0001F44D"
+
+
+def _message(text=GROUP_TEXT):
+    return RelayMessage(text=text, timestamp=1700000000001, channel_ref=SIGNAL_REF)
+
+
+def _reaction(target_ref=SIGNAL_REF):
+    return RelayReaction(emoji=THUMBS_UP, timestamp=1700000000002, target_ref=target_ref)
+
+
+class FakeRelay:
+    def __init__(self, receipts):
+        self.receipts = receipts
+        self.membership_changed = Mock()
+        self.not_relayable = Mock()
+        self.lookup_reaction = Mock(
+            side_effect=lambda reaction: {SIGNAL_REF: OUTBOX_ID}.get(reaction.target_ref)
+        )
+
+
+@pytest.fixture
+def wire(tmp_path):
+    def build(*, relay_enabled=True):
+        channel, gate, factory, core, _, tool = _wire()
+        commands = core._commands = Mock(wraps=OwnerCommands())
+        allowlist = AllowlistFilter(OWNER)
+        allowlist.allows = Mock(wraps=allowlist.allows)
+        gate.deliver = Mock(wraps=gate.deliver)
+        gate.deliver_reaction = Mock(wraps=gate.deliver_reaction)
+        core.submit = AsyncMock(wraps=core.submit)
+        acknowledgement = SimpleNamespace(receipt=AsyncMock())
+        audit_path = tmp_path / "audit.jsonl"
+        relay = FakeRelay(RelayReceipts(AuditLog(audit_path, clock=lambda: 1.0)))
+        relay_options = {"relay": relay} if relay_enabled else {}
+        dispatcher = Dispatcher(
+            allowlist, gate, core, acknowledgement=acknowledgement, **relay_options
+        )
+        return SimpleNamespace(
+            dispatcher=dispatcher, core=core, gate=gate, channel=channel, factory=factory,
+            tool=tool, allowlist=allowlist, acknowledgement=acknowledgement, relay=relay,
+            audit_path=audit_path, commands=commands,
+        )
+
+    return build
+
+
+def _assert_dm_path_untouched(w):
+    w.allowlist.allows.assert_not_called()
+    w.core.submit.assert_not_called()
+    w.gate.deliver.assert_not_called()
+    w.gate.deliver_reaction.assert_not_called()
+    w.acknowledgement.receipt.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "item", [_message(), _message("yes"), _reaction()],
+    ids=["plain-text", "approval-keyword", "thumbs-up"],
+)
+async def test_group_item_leaves_pending_approval_for_a_later_direct_yes(wire, item):
+    w = wire()
+    turn = asyncio.create_task(w.core.process("mutate"))
+    try:
+        await asyncio.wait_for(_until(w.gate.has_pending), BOUND)
+        before = list(w.channel.sent)
+        await asyncio.wait_for(w.dispatcher.on_inbound(item), BOUND)
+
+        queued = w.dispatcher.relay_queue.get_nowait()
+        if isinstance(item, RelayReaction):
+            assert (queued.reaction, queued.ref) == (item, OUTBOX_ID)
+        else:
+            assert queued is item
+        _assert_dm_path_untouched(w)
+        assert w.gate.has_pending()
+        assert not turn.done()
+        assert w.tool.calls == []
+        assert w.channel.sent == before
+        assert w.core._queue.empty()
+
+        await w.dispatcher.on_inbound(_msg("yes"))
+        await asyncio.wait_for(turn, BOUND)
+        assert w.tool.calls == [{"x": 1}]
+        assert w.channel.sent[-1] == "did mutate"
+    finally:
+        await _cancel(turn)
+        await w.core.aclose()
+
+
+@pytest.mark.parametrize("text", ["/new", "/remember x"])
+async def test_group_command_is_queued_verbatim_without_touching_the_session(wire, text):
+    w = wire()
+    await w.core.process("open a session")
+    session = w.core._session
+    try:
+        assert session is not None
+        before = list(w.channel.sent)
+        w.commands.reset_mock()
+        item = _message(text)
+        await asyncio.wait_for(w.dispatcher.on_inbound(item), BOUND)
+        assert w.dispatcher.relay_queue.get_nowait() is item
+        _assert_dm_path_untouched(w)
+        assert w.core._session is session
+        w.commands.handle.assert_not_called()
+        assert w.channel.sent == before
+    finally:
+        await w.core.aclose()
+
+
+@pytest.mark.parametrize("session_open", [False, True], ids=["cold", "warm"])
+async def test_relay_text_starts_no_turn_or_session(wire, monkeypatch, session_open):
+    w = wire()
+    model = AsyncMock(return_value="test reply")
+    monkeypatch.setattr(ScriptedSession, "run_turn", model)
+    if session_open:
+        await w.core.process("open a session")
+        model.reset_mock()
+    session = w.core._session
+    try:
+        item = _message()
+        await asyncio.wait_for(w.dispatcher.on_inbound(item), BOUND)
+        assert w.dispatcher.relay_queue.get_nowait() is item
+        _assert_dm_path_untouched(w)
+        assert w.core._queue.empty()
+        assert w.core._session is session
+        assert w.factory.created == int(session_open)
+        model.assert_not_called()
+    finally:
+        await w.core.aclose()
+
+
+async def test_relay_text_is_admitted_while_owner_turn_and_core_queue_are_busy(wire, monkeypatch):
+    w = wire()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def run_turn(_session, text):
+        if text == "running":
+            started.set()
+            await release.wait()
+        return f"reply:{text}"
+
+    monkeypatch.setattr(ScriptedSession, "run_turn", run_turn)
+    worker = asyncio.create_task(w.core.run())
+    try:
+        await w.dispatcher.on_inbound(_msg("running"))
+        await asyncio.wait_for(started.wait(), BOUND)
+        await w.dispatcher.on_inbound(_msg("waiting"))
+        assert w.core._queue.qsize() == 1
+        item = _message()
+        await asyncio.wait_for(w.dispatcher.on_inbound(item), BOUND)
+        assert w.dispatcher.relay_queue.get_nowait() is item
+        assert w.core._queue.qsize() == 1
+        assert w.channel.sent == []
+        release.set()
+        await asyncio.wait_for(w.core._queue.join(), BOUND)
+        assert w.channel.sent == ["reply:running", "reply:waiting"]
+    finally:
+        await _cancel(worker)
+        await w.core.aclose()
+
+
+async def _fill(w):
+    queue = w.dispatcher.relay_queue
+    assert queue.maxsize == QUEUE_LIMIT
+    for index in range(QUEUE_LIMIT):
+        await asyncio.wait_for(w.dispatcher.on_inbound(_message(str(index))), BOUND)
+    assert queue.full()
+    return queue
+
+
+async def test_full_relay_queue_records_loss_and_receive_loop_answers_next_dm(wire, caplog):
+    w = wire()
+    queue = await _fill(w)
+    queue.put_nowait = Mock(wraps=queue.put_nowait)
+    queue.put = AsyncMock(wraps=queue.put)
+    overflow = _message("é " + GROUP_TEXT)
+
+    async def messages():
+        yield overflow
+        yield _msg("still there?")
+        await _until(lambda: bool(w.channel.sent))
+
+    w.channel.messages = messages
+    with caplog.at_level(logging.INFO, logger="henk.app"):
+        await asyncio.wait_for(App(w.channel, w.dispatcher, w.core).run(), BOUND)
+
+    queue.put_nowait.assert_called_once_with(overflow)
+    queue.put.assert_not_called()
+    assert [queue.get_nowait().text for _ in range(QUEUE_LIMIT)] == [
+        str(index) for index in range(QUEUE_LIMIT)
+    ]
+    assert w.channel.sent == ["echo:still there?"]
+    w.core.submit.assert_awaited_once_with("still there?")
+    assert read_audit_records(w.audit_path) == [{
+        "schema_version": 7, "record_type": "relay", "relay": "pam", "at": 1.0,
+        "direction": "in", "outcome": "lost", "kind": "text",
+        "byte_length": len(overflow.text.encode("utf-8")),
+    }]
+    assert any("lost" in record.getMessage().lower() for record in caplog.records)
+    assert GROUP_TEXT not in caplog.text
+
+
+async def test_membership_change_reaches_relay_immediately_with_queue_full(wire):
+    w = wire()
+    queue = await _fill(w)
+    queue.put_nowait = Mock(wraps=queue.put_nowait)
+    item = RelayMembershipChanged()
+    await asyncio.wait_for(w.dispatcher.on_inbound(item), BOUND)
+    w.relay.membership_changed.assert_called_once_with(item)
+    queue.put_nowait.assert_not_called()
+    assert queue.full()
+    assert read_audit_records(w.audit_path) == []
+    _assert_dm_path_untouched(w)
+
+
+async def test_unrelayable_item_reaches_relay_without_using_dm_path(wire):
+    w = wire()
+    item = NotRelayable()
+    await asyncio.wait_for(w.dispatcher.on_inbound(item), BOUND)
+    w.relay.not_relayable.assert_called_once_with(item)
+    _assert_dm_path_untouched(w)
+
+
+async def test_reaction_lookup_precedes_admission_and_only_matches_can_be_lost(wire, caplog):
+    w = wire()
+    queue = w.dispatcher.relay_queue
+    original_put = queue.put_nowait
+
+    def put_after_lookup(item):
+        w.relay.lookup_reaction.assert_called_with(item.reaction)
+        original_put(item)
+
+    match = _reaction()
+    miss = _reaction("held-by-nobody")
+    with caplog.at_level(logging.INFO, logger="henk.app"):
+        await asyncio.wait_for(w.dispatcher.on_inbound(miss), BOUND)
+        assert queue.empty()
+        assert read_audit_records(w.audit_path) == []
+        assert any("reaction" in record.getMessage().lower() for record in caplog.records)
+        caplog.clear()
+
+        queue.put_nowait = Mock(side_effect=put_after_lookup)
+        await asyncio.wait_for(w.dispatcher.on_inbound(match), BOUND)
+        queue.put_nowait.assert_called_once()
+        queued = queue.get_nowait()
+        assert (queued.reaction, queued.ref) == (match, OUTBOX_ID)
+
+        queue.put_nowait = original_put
+        await _fill(w)
+        queue.put_nowait = Mock(side_effect=put_after_lookup)
+        await asyncio.wait_for(w.dispatcher.on_inbound(miss), BOUND)
+        queue.put_nowait.assert_not_called()
+        assert read_audit_records(w.audit_path) == []
+        assert any("reaction" in record.getMessage().lower() for record in caplog.records)
+        await asyncio.wait_for(w.dispatcher.on_inbound(match), BOUND)
+        queue.put_nowait.assert_called_once()
+
+    assert queue.full()
+    assert w.relay.lookup_reaction.call_count == 4
+    assert read_audit_records(w.audit_path) == [{
+        "schema_version": 7, "record_type": "relay", "relay": "pam", "at": 1.0,
+        "direction": "in", "outcome": "lost", "kind": "reaction", "ref": OUTBOX_ID,
+    }]
+    assert THUMBS_UP not in caplog.text
+    _assert_dm_path_untouched(w)
+
+
+@pytest.mark.parametrize(
+    "item", [_message(), _reaction(), NotRelayable(), RelayMembershipChanged()],
+    ids=["text", "reaction", "not-relayable", "membership"],
+)
+async def test_relay_item_without_collaborator_is_logged_and_dropped(wire, caplog, item):
+    w = wire(relay_enabled=False)
+    with caplog.at_level(logging.INFO, logger="henk.app"):
+        await asyncio.wait_for(w.dispatcher.on_inbound(item), BOUND)
+    _assert_dm_path_untouched(w)
+    assert any("relay" in record.getMessage().lower() for record in caplog.records)
+    assert GROUP_TEXT not in caplog.text
+    assert THUMBS_UP not in caplog.text
+    assert SIGNAL_REF not in caplog.text

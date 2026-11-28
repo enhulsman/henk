@@ -1,10 +1,11 @@
-"""Composition layer: wires adapter → allowlist → gate-routing → agent core.
+"""Composition layer for relay and owner traffic from the channel adapter.
 
 This is the run path the security controls actually live in. Without it, the
 allowlist, the gate, and the core are unwired islands (scrutiny C3). The
 ``Dispatcher`` enforces the ordering the specs require:
 
-1. every inbound message passes the owner allowlist first (strangers dropped);
+1. relay items go to the relay before the owner path;
+   other inbound items pass the owner allowlist (strangers dropped);
 2. while an approval is pending, the message is classified by the gate BEFORE
    normal queueing — an unrelated message fails the pending approval closed and
    is then re-queued as a normal turn (never swallowed);
@@ -24,19 +25,55 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
+from typing import Protocol
 
 from henk.agent.core import AgentCore
+from henk.audit.relay import RelayReceipts
 from henk.channel.acknowledge import OwnerAcknowledgement
 from henk.channel.allowlist import AllowlistFilter
-from henk.channel.base import ChannelAdapter, InboundMessage, InboundReaction
+from henk.channel.base import (
+    ChannelAdapter,
+    InboundMessage,
+    InboundReaction,
+    NotRelayable,
+    RelayMembershipChanged,
+    RelayMessage,
+    RelayReaction,
+)
 from henk.gate.approval import ApprovalGate, Classification
 
 logger = logging.getLogger("henk.app")
+_RELAY_QUEUE_LIMIT = 20
+_RelayItem = RelayMessage | RelayReaction | NotRelayable | RelayMembershipChanged
+
+
+@dataclass(frozen=True)
+class MatchedRelayReaction:
+    """A reaction bound at admission to the outbox ID it refers to."""
+
+    reaction: RelayReaction
+    ref: str
+
+
+class RelayDispatch(Protocol):
+    """Relay services used from the receive loop. Callbacks do no network I/O."""
+
+    receipts: RelayReceipts
+
+    def membership_changed(self, item: RelayMembershipChanged) -> None:
+        """Invalidate the last membership read immediately."""
+        ...
+
+    def not_relayable(self, item: NotRelayable) -> None: ...
+
+    def lookup_reaction(self, item: RelayReaction) -> str | None:
+        """Return the matching outbox ID, or None on a miss."""
+        ...
 
 
 class Dispatcher:
-    """Routes an allowed inbound message to either the gate or the core queue,
-    and an allowed reaction to the gate only."""
+    """Routes relay items first, then applies the owner allowlist and gate."""
 
     def __init__(
         self,
@@ -45,6 +82,7 @@ class Dispatcher:
         core: AgentCore,
         *,
         acknowledgement: OwnerAcknowledgement | None = None,
+        relay: RelayDispatch | None = None,
     ) -> None:
         self._allowlist = allowlist
         self._gate = gate
@@ -53,8 +91,15 @@ class Dispatcher:
         # false (and in every test that predates it): then nothing is sent and
         # routing is exactly as before.
         self._acknowledgement = acknowledgement
+        self._relay = relay
+        self.relay_queue = asyncio.Queue[RelayMessage | MatchedRelayReaction](
+            maxsize=_RELAY_QUEUE_LIMIT
+        )
 
-    async def on_inbound(self, message: InboundMessage | InboundReaction) -> None:
+    async def on_inbound(self, message: InboundMessage | InboundReaction | _RelayItem) -> None:
+        if isinstance(message, _RelayItem):
+            self._dispatch_relay(message)
+            return
         if not self._allowlist.allows(message):
             return  # stranger / group: dropped silently, already logged
         if isinstance(message, InboundReaction):
@@ -80,6 +125,39 @@ class Dispatcher:
         # adapter was built with; nothing here can name another recipient.
         if self._acknowledgement is not None and message.channel_ref is not None:
             await self._acknowledgement.receipt(message.channel_ref)
+
+    def _dispatch_relay(self, item: _RelayItem) -> None:
+        relay = self._relay
+        if relay is None:
+            logger.warning("dropped relay item with no relay configured")
+            return
+        if isinstance(item, RelayMembershipChanged):
+            relay.membership_changed(item)
+            return
+        if isinstance(item, NotRelayable):
+            relay.not_relayable(item)
+            return
+
+        queued: RelayMessage | MatchedRelayReaction
+        if isinstance(item, RelayReaction):
+            ref = relay.lookup_reaction(item)
+            if ref is None:
+                logger.info("dropped relay reaction with no matching outbox message")
+                return
+            queued = MatchedRelayReaction(item, ref)
+        else:
+            queued = item
+
+        try:
+            self.relay_queue.put_nowait(queued)
+        except asyncio.QueueFull:
+            logger.warning("relay item lost because the queue is full")
+            if isinstance(queued, MatchedRelayReaction):
+                relay.receipts.inbound(outcome="lost", kind="reaction", ref=queued.ref)
+            else:
+                relay.receipts.inbound(
+                    outcome="lost", kind="text", byte_length=len(queued.text.encode("utf-8"))
+                )
 
 
 class App:
