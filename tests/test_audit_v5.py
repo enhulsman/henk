@@ -77,8 +77,8 @@ def _triage(**kw):
 
 def test_the_v5_document_stays_committed_and_pins_version_five():
     # Was "the current version is five". maintenance-calendar moved the current
-    # version to 6 (tests/test_audit_v6.py pins it); the v5 document stays.
-    assert SCHEMA_VERSION == 6
+    # version to 6 and pam-group-relay to 7. The v5 document stays.
+    assert SCHEMA_VERSION == 7
     assert AUDIT_SCHEMA_V5_PATH != AUDIT_SCHEMA_PATH
     assert AUDIT_SCHEMA_V5_PATH.name == "audit-record.v5.schema.json"
     assert V5_DOC["properties"]["schema_version"]["const"] == 5

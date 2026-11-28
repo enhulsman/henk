@@ -198,8 +198,9 @@ def test_schema_version_is_six():
     # and the `scheduler` initiator), 4 -> 5 by triage-quality (the session
     # record's `profile`, `effort`, `recording_id` and `prior_handoff_ids`) and
     # 5 -> 6 by maintenance-calendar (the `calendar`, `hold` and `hold-release`
-    # record types). This assertion exists so a bump is always deliberate.
-    assert SCHEMA_VERSION == 6
+    # record types) and 6 -> 7 by pam-group-relay (the `relay` record type).
+    # This assertion exists so a bump is always deliberate.
+    assert SCHEMA_VERSION == 7
 
 
 def test_v3_session_record_carries_executed_and_memory_hash():

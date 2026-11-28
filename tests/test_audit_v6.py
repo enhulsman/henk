@@ -34,17 +34,15 @@ from henk.audit import (
     AuditLog,
     CalendarReceipts,
     HoldReceipts,
-    authorization_record,
     calendar_record,
     hold_record,
     hold_release_record,
     reminder_record,
     session_record,
-    suppression_record,
 )
 from henk.events.pipeline import EventPipeline, PipelineConfig
 
-SCHEMA = json.loads(AUDIT_SCHEMA_PATH.read_text())
+SCHEMA = json.loads(AUDIT_SCHEMA_V6_PATH.read_text())
 V5 = json.loads(AUDIT_SCHEMA_V5_PATH.read_text())
 
 NEW_TYPES = ("calendar", "hold", "hold-release")
@@ -54,6 +52,9 @@ RAW = '{"id":"ev-1","title":"Gatus: svc/example-a","message":"..."}'
 
 
 def _validate(record) -> None:
+    # Project current builder and writer output onto the historical v6 document.
+    if record["schema_version"] == SCHEMA_VERSION:
+        record = record | {"schema_version": 6}
     jsonschema.validate(record, SCHEMA)
 
 
@@ -65,7 +66,7 @@ def _calendar(**kw):
         reference="ref-example-1",
     )
     base.update(kw)
-    return calendar_record(**base)
+    return calendar_record(**base) | {"schema_version": 6}
 
 
 def _hold(**kw):
@@ -78,41 +79,23 @@ def _hold(**kw):
         published_at=1_794_078_000.0,
     )
     base.update(kw)
-    return hold_record(**base)
+    return hold_record(**base) | {"schema_version": 6}
 
 
 def _release(**kw):
     base = dict(window_id="evt-placeholder-1", held=4, recovered=3, forwarded=1)
     base.update(kw)
-    return hold_release_record(**base)
+    return hold_release_record(**base) | {"schema_version": 6}
 
 
 # --- Version 6 -------------------------------------------------------------
 
 
-def test_the_current_version_is_six_and_its_document_is_committed():
-    assert SCHEMA_VERSION == 6
-    assert AUDIT_SCHEMA_V6_PATH == AUDIT_SCHEMA_PATH
-    assert AUDIT_SCHEMA_PATH.name == "audit-record.v6.schema.json"
+def test_the_v6_document_stays_committed_and_pins_version_six():
+    assert AUDIT_SCHEMA_V6_PATH != AUDIT_SCHEMA_PATH
+    assert AUDIT_SCHEMA_V6_PATH.name == "audit-record.v6.schema.json"
     assert SCHEMA["properties"]["schema_version"]["const"] == 6
     assert set(NEW_TYPES) <= set(SCHEMA["properties"]["record_type"]["enum"])
-
-
-def test_new_records_declare_the_new_version_and_validate():
-    # Scenario "New records declare the new version": every builder stamps v6.
-    for record in (
-        session_record(trigger="owner-message"),
-        suppression_record(identity_key="gatus:svc/example-a", reason="cooldown"),
-        authorization_record(tool="calendar_create_event", outcome="approved",
-                             tier="per-instance", reference="ref-example-1",
-                             turn_type="owner"),
-        reminder_record(reminder_id=1, due_at=1.0, transition="scheduled"),
-        _calendar(),
-        _hold(),
-        _release(),
-    ):
-        assert record["schema_version"] == 6
-        _validate(record)
 
 
 def test_the_v5_document_stays_committed_and_refuses_v6():
@@ -462,7 +445,7 @@ def _triage(identity, at, *, announceable, handoff=None):
     return session_record(
         trigger="event", event=[{"identity_key": identity}],
         handoff_message_id=handoff, announceable=announceable, at=at,
-    )
+    ) | {"schema_version": 6}
 
 
 def test_hold_records_do_not_disturb_rehydration():
