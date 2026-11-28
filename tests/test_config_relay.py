@@ -5,12 +5,14 @@ from __future__ import annotations
 import logging
 import os
 import re
+import traceback
 
 import pytest
 import yaml
 
 from henk import __main__ as entrypoint
 from henk.config import Config, ConfigError
+from henk.relay import envelope
 from henk.runtime import build_runtime
 from tests.test_config import SAMPLE, _minimal_raw
 
@@ -68,6 +70,31 @@ def test_invalid_relay_entries_refuse_startup_without_echoing_identifiers(relays
         assert identifier not in error
 
 
+@pytest.mark.parametrize(
+    "group_value",
+    [
+        pytest.param(f"!!int {GROUP_ID}", id="tagged-int"),
+        pytest.param(f"!!bool {GROUP_ID}", id="tagged-bool"),
+        pytest.param(f"!!timestamp 2026-13-01 # {GROUP_ID}", id="invalid-timestamp"),
+    ],
+)
+def test_yaml_construction_error_has_no_relay_identifiers(tmp_path, group_value):
+    raw = _raw_with_relays([_relay(members=[OWNER])])
+    source = yaml.safe_dump(raw).replace(f"group_id: {GROUP_ID}", f"group_id: {group_value}")
+    path = tmp_path / "config.yaml"
+    path.write_text(source, encoding="utf-8")
+
+    with pytest.raises(ConfigError, match="invalid configuration YAML") as caught:
+        Config.load(path, env={KEY_ENV: KEY_HEX})
+
+    error = caught.value
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    rendered = (str(error), repr(error), "".join(traceback.format_exception(error)))
+    for identifier in (GROUP_ID, OWNER):
+        assert all(identifier not in output for output in rendered)
+
+
 def test_relay_entry_defaults_to_the_owner_and_the_specified_timings():
     config = Config.from_dict(_raw_with_relays([_relay()]), env={KEY_ENV: KEY_HEX})
     (relay,) = config.signal.relays
@@ -80,12 +107,20 @@ def test_relay_entry_defaults_to_the_owner_and_the_specified_timings():
 
 def test_relay_entry_loads_explicit_members_and_timings():
     supplied = {name: value + 1 for name, value in TIMING_DEFAULTS.items()}
+    supplied.update(guard_max_envelopes=20, guard_window_minutes=15)
     entry = _relay(members=[OTHER_MEMBER, OWNER], **supplied)
     config = Config.from_dict(_raw_with_relays([entry]), env={KEY_ENV: KEY_HEX})
     (relay,) = config.signal.relays
     assert relay.members == (OTHER_MEMBER, OWNER)
     for name, value in supplied.items():
         assert getattr(relay, name) == value, name
+
+
+def test_relay_config_repr_omits_group_and_members():
+    raw = _raw_with_relays([_relay(members=[OWNER, OTHER_MEMBER])])
+    (relay,) = Config.from_dict(raw, env={KEY_ENV: KEY_HEX}).signal.relays
+    for identifier in (GROUP_ID, OWNER, OTHER_MEMBER):
+        assert identifier not in repr(relay)
 
 
 def test_members_without_the_owner_refuse_startup_without_echoing_identities():
@@ -126,6 +161,21 @@ def test_uppercase_hmac_key_with_a_trailing_newline_decodes_to_the_same_bytes():
     assert KEY_HEX not in repr(upper).lower()
 
 
+def test_config_uses_the_envelope_key_parser(monkeypatch):
+    calls = []
+    decoded = bytes.fromhex(KEY_HEX)
+
+    def parse_key(value):
+        calls.append(value)
+        return decoded
+
+    monkeypatch.setattr(envelope, "parse_key", parse_key)
+    configured = f" {KEY_HEX.upper()}\n"
+    config = Config.from_dict(_raw_with_relays([_relay()]), env={KEY_ENV: configured})
+    assert calls == [configured]
+    assert config.secrets.pam_relay_hmac_key == decoded
+
+
 @pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
 async def test_build_runtime_removes_the_hmac_key_from_the_environment(
     monkeypatch, tmp_path, enabled
@@ -145,11 +195,50 @@ async def test_build_runtime_removes_the_hmac_key_from_the_environment(
         await client.aclose()
 
 
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+async def test_build_runtime_scrubs_relay_key_before_sdk_factory(monkeypatch, tmp_path, enabled):
+    from henk.runtime import SdkSessionFactory
+
+    seen = []
+    original_init = SdkSessionFactory.__init__
+
+    def init(self, *args, **kwargs):
+        seen.append(KEY_ENV in os.environ)
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(SdkSessionFactory, "__init__", init)
+    monkeypatch.setenv(KEY_ENV, KEY_HEX)
+    raw = _raw_with_relays([_relay()] if enabled else [])
+    raw["audit"] = {"path": str(tmp_path / "audit.jsonl")}
+    raw["store"] = {"path": str(tmp_path / "store.db")}
+    config = Config.from_dict(raw, env=os.environ)
+    _, client = build_runtime(config)
+    try:
+        assert seen and not seen[0], f"{KEY_ENV} was present at the first SDK factory"
+    finally:
+        await client.aclose()
+
+
 def test_sample_config_leaves_the_relay_off_and_ships_only_the_placeholder_group():
     source = SAMPLE.read_text()
     assert yaml.safe_load(source)["signal"]["relays"] == []
     group_ids = re.findall(r"(?m)^[ \t]*(?:#[ \t]*)?group_id:[ \t]*(.*)$", source)
     assert [yaml.safe_load(group_id) for group_id in group_ids] == [GROUP_ID]
+
+
+def test_sample_relay_example_lists_the_placeholder_member():
+    source = SAMPLE.read_text(encoding="utf-8")
+    commented = re.search(r"(?m)^  # relays:\n(?:^  # {2,}.*\n)+", source)
+    assert commented is not None
+    example = yaml.safe_load(re.sub(r"(?m)^  # ", "", commented[0]))
+    assert example["relays"][0]["members"] == [OWNER]
+
+
+def test_env_example_leaves_relay_key_blank():
+    source = (SAMPLE.parent / ".env.example").read_text(encoding="utf-8")
+    assert [line for line in source.splitlines() if line.startswith(f"{KEY_ENV}=")] == [
+        f"{KEY_ENV}="
+    ]
 
 
 @pytest.mark.parametrize("name", TIMING_DEFAULTS)
@@ -159,6 +248,31 @@ def test_non_positive_relay_timings_refuse_startup(name, value):
     with pytest.raises(ConfigError, match=rf"{name}.*positive") as exc:
         Config.from_dict(raw, env={KEY_ENV: KEY_HEX})
     assert GROUP_ID not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        pytest.param("guard_max_envelopes", 20.5, id="fractional-count-below-ceiling"),
+        pytest.param("guard_max_envelopes", 30.5, id="fractional-count-above-ceiling"),
+        pytest.param("guard_max_envelopes", 31, id="too-many-parts"),
+        pytest.param("guard_window_minutes", 9, id="short-window"),
+    ],
+)
+def test_relay_guard_does_not_accept_a_weaker_limit(name, value):
+    raw = _raw_with_relays([_relay(**{name: value})])
+    with pytest.raises(ConfigError, match=name):
+        Config.from_dict(raw, env={KEY_ENV: KEY_HEX})
+
+
+@pytest.mark.parametrize("name", TIMING_DEFAULTS)
+@pytest.mark.parametrize("literal", [".inf", ".nan", "true", "false"], ids=[
+    "infinity", "nan", "true", "false",
+])
+def test_non_finite_and_boolean_relay_timings_refuse_startup(name, literal):
+    raw = _raw_with_relays([_relay(**{name: yaml.safe_load(literal)})])
+    with pytest.raises(ConfigError, match=name):
+        Config.from_dict(raw, env={KEY_ENV: KEY_HEX})
 
 
 def test_startup_pins_transport_loggers_to_warning_under_debug(monkeypatch, caplog):

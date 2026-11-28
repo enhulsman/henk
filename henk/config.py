@@ -10,7 +10,6 @@ from __future__ import annotations
 import dataclasses
 import math
 import os
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
@@ -24,6 +23,7 @@ from henk.calendar.token import (
     parse_service_account_key,
 )
 from henk.channel.base import MAX_CODE_POINT_BYTES
+from henk.relay import envelope
 
 
 #: The liveness deadline must be at least this whole multiple of the server's
@@ -394,7 +394,7 @@ class RelayConfig:
     members: tuple[str, ...] = field(repr=False)
     ack_timeout_seconds: float = 60
     silence_minutes: float = 7
-    guard_max_envelopes: int | float = 30
+    guard_max_envelopes: int = 30
     guard_window_minutes: float = 10
 
 
@@ -877,10 +877,11 @@ def _calendar_key(env: Mapping[str, str]) -> ServiceAccountKey:
 
 
 def _relay_hmac_key(env: Mapping[str, str]) -> bytes:
-    key = env.get(PAM_RELAY_HMAC_KEY_ENV, "").strip()
-    if re.fullmatch(r"[0-9a-fA-F]{64}", key) is None:
-        raise ConfigError(f"{PAM_RELAY_HMAC_KEY_ENV} must be 64 hexadecimal characters")
-    return bytes.fromhex(key)
+    try:
+        return envelope.parse_key(env.get(PAM_RELAY_HMAC_KEY_ENV))
+    except ValueError:
+        pass
+    raise ConfigError(f"{PAM_RELAY_HMAC_KEY_ENV} must be 64 hexadecimal characters")
 
 
 @dataclass(frozen=True)
@@ -914,14 +915,15 @@ class Config:
         cls, path: str | Path, env: Mapping[str, str] | None = None
     ) -> "Config":
         env = os.environ if env is None else env
+        source = Path(path).read_text()
         try:
-            raw = yaml.safe_load(Path(path).read_text()) or {}
-        except yaml.YAMLError as exc:
-            # PyYAML can quote source lines that contain relay identifiers.
-            mark = getattr(exc, "problem_mark", None)
-            location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
-            raise ConfigError(f"invalid configuration YAML{location}") from None
-        return cls.from_dict(raw, env)
+            raw = yaml.safe_load(source)
+        except Exception:
+            # Parser and constructor exceptions can carry relay identifiers.
+            pass
+        else:
+            return cls.from_dict(raw or {}, env)
+        raise ConfigError("invalid configuration YAML")
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any], env: Mapping[str, str]) -> "Config":
@@ -1306,6 +1308,11 @@ def _relay_settings(raw: Any, owner_id: str) -> tuple[RelayConfig, ...]:
         ):
             raise ConfigError(f"signal.relays {name} must be a positive finite number")
         timings[name] = value
+    count = timings["guard_max_envelopes"]
+    if type(count) is not int or count > 30:
+        raise ConfigError("signal.relays guard_max_envelopes must be a whole number at most 30")
+    if timings["guard_window_minutes"] < 10:
+        raise ConfigError("signal.relays guard_window_minutes must be at least 10")
     return (RelayConfig("pam", group_id, tuple(members), **timings),)
 
 

@@ -87,3 +87,22 @@ def test_a_refused_command_removes_the_relay_key_too(tmp_path, monkeypatch):
     code, _, err = _main(["list"], load_config=lambda: config)
     assert code == cli.REFUSED, err
     assert PAM_RELAY_HMAC_KEY_ENV not in os.environ
+
+
+def test_run_handler_starts_with_relay_key_removed(tmp_path, monkeypatch):
+    monkeypatch.setenv(PAM_RELAY_HMAC_KEY_ENV, KEY_HEX)
+    config = _config(tmp_path, relay=True)
+
+    def resolve_source(loaded_config, source_id):
+        assert loaded_config is config
+        assert source_id == "local-recording"
+        assert PAM_RELAY_HMAC_KEY_ENV not in os.environ
+        raise cli.ReplayRefused("Stopped before creating a replay session")
+
+    monkeypatch.setattr(cli, "resolve_source", resolve_source)
+    code, _, err = _main(
+        ["run", "local-recording", "--model", "claude-sonnet-4-6", "--effort", "high"],
+        load_config=lambda: config,
+    )
+    assert code == cli.REFUSED
+    assert "Stopped before creating a replay session" in err
