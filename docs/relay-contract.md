@@ -154,13 +154,22 @@ v|topic|id|ts|kind|ref|part|text
 
 Each receiver applies these checks in order and discards the envelope at the first failure:
 
-1. Body at most 3000 bytes and valid JSON object, all fields present and typed as above.
-   Otherwise: cause **malformed**.
+1. Body at most 3000 bytes and a valid JSON object; all fields present and typed as above;
+   and every value within the rules that do not depend on the topic: the field table, the
+   typing rules, and the per-kind rules of `text` and `ack`. Otherwise: cause **malformed**.
 2. MAC as above, with the topic it was read from. Otherwise: cause **bad MAC**.
 3. `ts` not older than 72 hours and not more than 300 seconds in the future on the
    receiver's clock. Otherwise: cause **clock**.
-4. The kind is allowed on that topic for that receiver (see "Who publishes what"; the
-   inbox-`part` rule and the `reaction` rules above). Otherwise: cause **malformed**.
+4. The kind is allowed on that topic for that receiver (see "Who publishes what"), an
+   inbox `text` has `part` `[1,1]`, and a `reaction` meets its per-kind rules above.
+   Otherwise: cause **malformed**.
+
+An envelope that fails more than one check is reported under the first step it fails. Both
+sides test these three cases:
+- an outbox `text` with `part` `[5,5]` and a wrong `mac` is **malformed** (step 1);
+- a `reaction` whose emoji is over 64 bytes, with a wrong `mac`, is a **bad MAC** (step 2);
+- a `reaction` read from `pam-outbox` with a valid `mac` and a `ts` older than 72 hours is
+  **clock** (step 3).
 
 What happens to a discard:
 - Nothing from a discarded envelope is acted on, acknowledged or written to any record.
@@ -343,12 +352,14 @@ The fixture's shape:
 (`ts` is any fixed integer. The `envelope` objects carry no `mac`: the expected value is
 `mac` beside them.)
 
-Fixture SHA-256: *not yet recorded.* It is written here when the fixture is created, and
-never edited afterwards without a new contract version.
+Fixture SHA-256: `bd83c328f43a5c05dc3b80d7b878f9c444f7f30c0160e562964405ae25a047c4`
+(recorded 2026-11-28). It is never edited afterwards without a new contract version.
 
 ## Changelog
 
-- v1 (2026-11-26): first version.
+- v1 (2026-11-28): first version, fixed when the fixture's SHA-256 was recorded.
+- v1 draft, 2026-11-28, before the fixture was recorded: the checks on receipt say which
+  value rules step 1 and step 4 each cover, and name three cases that fail two checks.
 - v1 draft, 2026-11-26, before any implementation or fixture existed: adds the kind
   `reaction` on `pam-inbox` (the owner's emoji on one of Pam's messages), its ack, the
   id-retention rule and a third fixture vector. Henk's `agent-relay` spec and Pam's
