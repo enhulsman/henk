@@ -125,6 +125,30 @@ def test_verifier_uses_compare_digest(monkeypatch):
     assert calls == [(TEXT["mac"], TEXT["mac"])]
 
 
+@pytest.mark.parametrize(
+    ("mac", "comparison"),
+    [
+        pytest.param("0" * 64, True, id="wrong-mac-accepted"),
+        pytest.param(TEXT["mac"], False, id="right-mac-rejected"),
+    ],
+)
+def test_compare_digest_result_decides_mac_acceptance(monkeypatch, mac, comparison):
+    calls = []
+
+    def compare(received, expected):
+        calls.append((received, expected))
+        return comparison
+
+    monkeypatch.setattr(hmac, "compare_digest", compare)
+    relay = _relay()
+    body = _body(_wire(mac=mac))
+    if comparison:
+        assert relay.parse_envelope(OUTBOX, KEY, body, now_ms=NOW).mac == mac
+    else:
+        _discard(relay, body, "bad MAC")
+    assert calls == [(mac, TEXT["mac"])]
+
+
 def test_relay_envelope_repr_omits_text_and_mac():
     relay = _relay()
     envelope = relay.parse_envelope(OUTBOX, KEY, _body(_wire()), now_ms=NOW)
@@ -284,10 +308,19 @@ def test_unknown_fields_are_ignored_and_unsigned():
         assert json.loads(relay.serialize_envelope(parsed)) == _wire()
 
 
-@pytest.mark.parametrize("mac", [TEXT["mac"].upper(), "0" * 64, "0" * 63, "ø" * 64])
-def test_bad_mac_is_classified_separately(mac):
+@pytest.mark.parametrize(
+    ("mac", "now_ms"),
+    [
+        pytest.param(TEXT["mac"].upper(), NOW, id="otherwise-valid-uppercase"),
+        pytest.param("0" * 64, NOW, id="wrong"),
+        pytest.param("0" * 63, NOW, id="short"),
+        pytest.param("ø" * 64, NOW, id="non-hex"),
+        pytest.param(TEXT["mac"].upper(), NOW + MAX_AGE_MS + 1, id="uppercase-before-clock"),
+    ],
+)
+def test_bad_mac_is_classified_separately(mac, now_ms):
     relay = _relay()
-    _discard(relay, _body(_wire(mac=mac)), "bad MAC")
+    _discard(relay, _body(_wire(mac=mac)), "bad MAC", now_ms=now_ms)
 
 
 def test_tampered_text_fails_mac_without_echoing_text(caplog):
@@ -332,10 +365,29 @@ def test_discard_precedence_applies_mac_then_clock_then_topic_rules():
             OUTBOX, _signed_body(REACTION, topic=OUTBOX), NOW + MAX_AGE_MS + 1, "clock",
             id="clock-before-direction",
         ),
+        pytest.param(
+            OUTBOX, '{"v":true,' + _body(_wire(mac="0" * 64))[1:], NOW, "malformed",
+            id="repeated-version-before-mac",
+        ),
     ],
 )
 def test_first_failed_receipt_check_sets_the_cause(topic, body, now, cause):
     _discard(_relay(), body, cause, topic=topic, now_ms=now)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param('{"v":true,' + _body(_wire())[1:], id="root"),
+        pytest.param(_body(_wire())[:-1] + ',"extra":{"x":1,"x":2}}', id="extra-object"),
+        pytest.param(
+            _body(_wire())[:-1] + r',"extra":[{"nested":{"\u0078":1,"x":2}}]}',
+            id="nested-in-array",
+        ),
+    ],
+)
+def test_repeated_json_member_names_are_malformed_even_with_correct_mac(body):
+    _discard(_relay(), body, "malformed")
 
 
 def test_valid_outbox_ack_is_accepted():
@@ -348,19 +400,27 @@ def test_valid_outbox_ack_is_accepted():
 @pytest.mark.parametrize(
     ("vector", "payload"), [(TEXT, CANARY), (REACTION, "🪿🏽")], ids=["text", "emoji"],
 )
-async def test_discarded_body_is_absent_from_all_log_records(caplog, vector, payload):
+@pytest.mark.parametrize("cause", ["bad MAC", "clock", "malformed"])
+async def test_discarded_body_is_absent_from_all_log_records(caplog, vector, payload, cause):
     caplog.set_level(logging.DEBUG)
     caplog.set_level(logging.DEBUG, logger="henk.relay.envelope")
 
     async def notify(_line):
         pass
 
-    wire = _wire(vector, text=payload)
+    topic = vector["topic"]
+    if cause == "clock":
+        body = _signed_body(vector, text=payload, ts=NOW - MAX_AGE_MS - 1)
+    else:
+        wire = _wire(vector, text=payload)
+        if cause == "malformed":
+            wire["v"] = True
+        body = _body(wire)
     receiver = _relay().EnvelopeReceiver(KEY, notify)
-    received = await receiver.receive(vector["topic"], _body(wire), now_ms=NOW, day=date(2026, 1, 1))
+    received = await receiver.receive(topic, body, now_ms=NOW, day=date(2026, 1, 1))
     assert received is None
-    assert any("bad MAC" in record.getMessage() for record in caplog.records)
-    for value in (payload, wire["mac"]):
+    assert any(cause in record.getMessage() for record in caplog.records)
+    for value in (payload, json.loads(body)["mac"], json.dumps(payload, ensure_ascii=True)[1:-1]):
         assert value not in caplog.text
         assert all(value not in repr(vars(record)) for record in caplog.records)
 

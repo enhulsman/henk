@@ -915,15 +915,26 @@ class Config:
         cls, path: str | Path, env: Mapping[str, str] | None = None
     ) -> "Config":
         env = os.environ if env is None else env
-        source = Path(path).read_text()
+        try:
+            source = Path(path).read_text(encoding="utf-8")
+        except UnicodeError:
+            source = None
+        if source is None:
+            raise ConfigError("configuration file is not valid UTF-8")
+
+        message = "invalid configuration YAML"
         try:
             raw = yaml.safe_load(source)
+        except yaml.MarkedYAMLError as error:
+            mark = error.problem_mark
+            if mark is not None:
+                message += f" (line {mark.line + 1}, column {mark.column + 1})"
         except Exception:
             # Parser and constructor exceptions can carry relay identifiers.
             pass
         else:
             return cls.from_dict(raw or {}, env)
-        raise ConfigError("invalid configuration YAML")
+        raise ConfigError(message)
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any], env: Mapping[str, str]) -> "Config":

@@ -95,6 +95,47 @@ def test_yaml_construction_error_has_no_relay_identifiers(tmp_path, group_value)
         assert all(identifier not in output for output in rendered)
 
 
+def test_invalid_utf8_config_error_has_no_relay_identifiers(tmp_path):
+    raw = _raw_with_relays([_relay(members=[OWNER])])
+    path = tmp_path / "config.yaml"
+    path.write_bytes(yaml.safe_dump(raw).encode("utf-8") + b"# \xff\n")
+
+    with pytest.raises(ConfigError, match="UTF-8") as caught:
+        Config.load(path, env={KEY_ENV: KEY_HEX})
+
+    error = caught.value
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    rendered = (str(error), repr(error), "".join(traceback.format_exception(error)))
+    for identifier in (GROUP_ID, OWNER):
+        assert all(identifier not in output for output in rendered)
+
+
+def test_missing_config_file_still_raises_file_not_found(tmp_path):
+    path = tmp_path / "missing.yaml"
+    with pytest.raises(FileNotFoundError) as caught:
+        Config.load(path, env={})
+    assert caught.value.filename == str(path)
+
+
+def test_yaml_syntax_error_reports_only_numeric_location(tmp_path):
+    source_line = f"    - {{group_id: {GROUP_ID}, members: [{OWNER}]]}}"
+    path = tmp_path / "config.yaml"
+    path.write_text(f"signal:\n  relays:\n{source_line}\n", encoding="utf-8")
+
+    with pytest.raises(ConfigError) as caught:
+        Config.load(path, env={KEY_ENV: KEY_HEX})
+
+    error = caught.value
+    column = source_line.rindex("]") + 1
+    assert str(error) == f"invalid configuration YAML (line 3, column {column})"
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    rendered = (str(error), repr(error), "".join(traceback.format_exception(error)))
+    for private in (source_line.strip(), GROUP_ID, OWNER):
+        assert all(private not in output for output in rendered)
+
+
 def test_relay_entry_defaults_to_the_owner_and_the_specified_timings():
     config = Config.from_dict(_raw_with_relays([_relay()]), env={KEY_ENV: KEY_HEX})
     (relay,) = config.signal.relays
@@ -239,6 +280,17 @@ def test_env_example_leaves_relay_key_blank():
     assert [line for line in source.splitlines() if line.startswith(f"{KEY_ENV}=")] == [
         f"{KEY_ENV}="
     ]
+
+
+def test_env_example_explains_relay_key_placement():
+    source = (SAMPLE.parent / ".env.example").read_text(encoding="utf-8")
+    lines = source.splitlines()
+    key_line = lines.index(f"{KEY_ENV}=")
+    assert key_line > 0
+    comment = lines[key_line - 1]
+    assert comment.startswith("#")
+    assert "placed by token-place" in comment
+    assert "never on the vps" in comment
 
 
 @pytest.mark.parametrize("name", TIMING_DEFAULTS)

@@ -173,6 +173,13 @@ def _reject_json_constant(_value: str) -> None:
     raise EnvelopeError("malformed")
 
 
+def _read_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    members = dict(pairs)
+    if len(members) != len(pairs):
+        raise EnvelopeError("malformed")
+    return members
+
+
 def _decode_body(body: str | bytes) -> object:
     if not isinstance(body, (str, bytes)) or len(body) > MAX_BODY_BYTES:
         raise EnvelopeError("malformed")
@@ -181,7 +188,9 @@ def _decode_body(body: str | bytes) -> object:
 
     try:
         decoded = body.decode("utf-8") if isinstance(body, bytes) else body
-        return json.loads(decoded, parse_constant=_reject_json_constant)
+        return json.loads(
+            decoded, object_pairs_hook=_read_json_object, parse_constant=_reject_json_constant,
+        )
     except (ValueError, RecursionError):
         pass
     # Decoder errors can carry the input body.
