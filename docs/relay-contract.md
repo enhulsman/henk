@@ -154,9 +154,12 @@ v|topic|id|ts|kind|ref|part|text
 
 Each receiver applies these checks in order and discards the envelope at the first failure:
 
-1. Body at most 3000 bytes and a valid JSON object; all fields present and typed as above;
-   and every value within the rules that do not depend on the topic: the field table, the
-   typing rules, and the per-kind rules of `text` and `ack`. Otherwise: cause **malformed**.
+1. Body at most 3000 bytes and a valid JSON object in which no member name occurs twice;
+   all fields present with the JSON types of the field table; and every value within the
+   rules that do not depend on the topic: the field table, the typing rules, and the
+   per-kind rules of `text` and `ack`. Two things are left to later steps: of `mac` this
+   step checks only that it is a string (its spelling and its value are step 2), and the
+   value rules of a `reaction` are step 4. Otherwise: cause **malformed**.
 2. MAC as above, with the topic it was read from. Otherwise: cause **bad MAC**.
 3. `ts` not older than 72 hours and not more than 300 seconds in the future on the
    receiver's clock. Otherwise: cause **clock**.
@@ -165,11 +168,14 @@ Each receiver applies these checks in order and discards the envelope at the fir
    Otherwise: cause **malformed**.
 
 An envelope that fails more than one check is reported under the first step it fails. Both
-sides test these three cases:
+sides test these cases:
 - an outbox `text` with `part` `[5,5]` and a wrong `mac` is **malformed** (step 1);
 - a `reaction` whose emoji is over 64 bytes, with a wrong `mac`, is a **bad MAC** (step 2);
 - a `reaction` read from `pam-outbox` with a valid `mac` and a `ts` older than 72 hours is
   **clock** (step 3).
+- an otherwise valid envelope whose `mac` is in upper case is a **bad MAC** (step 2);
+- an object with two `v` members, `true` then `1`, and a wrong `mac` is **malformed**
+  (step 1).
 
 What happens to a discard:
 - Nothing from a discarded envelope is acted on, acknowledged or written to any record.
@@ -358,6 +364,11 @@ Fixture SHA-256: `bd83c328f43a5c05dc3b80d7b878f9c444f7f30c0160e562964405ae25a047
 ## Changelog
 
 - v1 (2026-11-28): first version, fixed when the fixture's SHA-256 was recorded.
+- v1 clarified, 2026-11-28, the night the fixture was recorded and before any second
+  implementation existed or anything was published: step 1 of the checks on receipt
+  refuses a repeated member name and leaves the spelling of `mac` to step 2 and the value
+  rules of a `reaction` to step 4; two more two-failure cases are named. The fixture and
+  its SHA-256 are unchanged, so this stays v1.
 - v1 draft, 2026-11-28, before the fixture was recorded: the checks on receipt say which
   value rules step 1 and step 4 each cover, and name three cases that fail two checks.
 - v1 draft, 2026-11-26, before any implementation or fixture existed: adds the kind
