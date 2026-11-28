@@ -1302,37 +1302,49 @@ def _load_error_exposes_relay_identifier(error: Exception, raw: Any) -> bool:
         if current is None or id(current) in seen:
             continue
         seen.add(id(current))
-        diagnostic = str(current)
-        arguments = repr(current.args)
-        if any(value in diagnostic or value in arguments for value in spellings):
+        # Each argument on its own: the tuple's punctuation is not content.
+        rendered = [str(current)]
+        for argument in current.args:
+            rendered += [str(argument), repr(argument)]
+        if any(value in text for text in rendered for value in spellings):
             return True
         pending.extend((current.__cause__, current.__context__))
     return False
 
 
 def _raw_relay_identifiers(relays: Any) -> set[str]:
-    """Find explicit identifiers even when the relay settings have the wrong shape."""
+    """Find explicit identifiers even when the relay settings have the wrong shape.
+
+    Private is every string that is a ``group_id`` value, or that sits anywhere
+    below a ``members`` key: list items, set items, mapping keys and values.
+    """
     identifiers: set[str] = set()
-    pending = [relays]
-    seen: set[int] = set()
+    pending: list[tuple[Any, bool]] = [(relays, False)]
+    seen: set[tuple[int, bool]] = set()
     while pending:
-        entry = pending.pop()
-        if id(entry) in seen:
+        entry, private = pending.pop()
+        if isinstance(entry, str):
+            if private and entry:
+                identifiers.add(entry)
             continue
-        seen.add(id(entry))  # YAML aliases may refer to an enclosing container.
-        if isinstance(entry, list):
-            pending.extend(entry)
-        elif isinstance(entry, Mapping):
-            pending.extend(entry.values())
-            group_id = entry.get("group_id")
-            if isinstance(group_id, str) and group_id:
-                identifiers.add(group_id)
-            members = entry.get("members")
-            if isinstance(members, Mapping):
-                members = members.values()
-            elif not isinstance(members, list):
-                members = (members,)
-            identifiers.update(member for member in members if isinstance(member, str) and member)
+        if not isinstance(entry, (Mapping, list, tuple, set, frozenset)):
+            continue
+        if (id(entry), private) in seen:
+            continue
+        seen.add((id(entry), private))  # YAML aliases may refer to an enclosing container.
+        if isinstance(entry, Mapping):
+            for key, value in entry.items():
+                if private:
+                    pending.append((key, True))
+                if key == "group_id":
+                    if isinstance(value, str):
+                        pending.append((value, True))
+                    else:
+                        pending.append((value, private))
+                else:
+                    pending.append((value, private or key == "members"))
+        else:
+            pending.extend((item, private) for item in entry)
     return identifiers
 
 

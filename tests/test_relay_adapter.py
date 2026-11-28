@@ -831,3 +831,42 @@ def test_a_relay_group_text_beside_a_direct_sync_copy_is_dropped(caplog):
     with caplog.at_level(logging.DEBUG):
         item = relay_adapter(FakeBridge())._convert(raw)
     assert_malformed_drop(item, caplog, TEXT, GROUP_ID)
+
+
+def test_three_message_shapes_with_only_the_sync_copy_in_the_relay_group_are_dropped(caplog):
+    raw = group_text()
+    env = raw["envelope"]
+    data = env["dataMessage"]
+    env["syncMessage"] = {"sentMessage": copy.deepcopy(data)}
+    del data["groupInfo"]
+    env["editMessage"] = {"targetSentTimestamp": TARGET_TS, "dataMessage": copy.deepcopy(data)}
+
+    with caplog.at_level(logging.DEBUG):
+        item = relay_adapter(FakeBridge())._convert(raw)
+    assert_malformed_drop(item, caplog, TEXT, GROUP_ID)
+
+
+def test_a_null_sync_member_beside_a_relay_group_text_is_still_a_relay_message():
+    raw = group_text()
+    raw["envelope"]["syncMessage"] = None
+
+    item = relay_adapter(FakeBridge())._convert(raw)
+    assert_relay_type(item, "RelayMessage")
+    assert item.text == TEXT
+
+
+@pytest.mark.parametrize("configured", [False, True], ids=["no-relay", "relay"])
+def test_a_malformed_dm_timestamp_keeps_the_diagnostic_it_has_always_had(configured):
+    raw = group_text("direct question")
+    data = raw["envelope"]["dataMessage"]
+    del data["groupInfo"]
+    data["timestamp"] = "not-a-timestamp"
+    adapter = (
+        relay_adapter(FakeBridge())
+        if configured
+        else SignalAdapter(FakeBridge(), owner=OWNER, account=ACCOUNT)
+    )
+
+    with pytest.raises(ValueError) as caught:
+        adapter._convert(raw)
+    assert str(caught.value) == "could not convert string to float: 'not-a-timestamp'"
