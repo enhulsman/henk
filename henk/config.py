@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import os
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
@@ -933,7 +934,12 @@ class Config:
             # Parser and constructor exceptions can carry relay identifiers.
             pass
         else:
-            return cls.from_dict(raw or {}, env)
+            try:
+                return cls.from_dict(raw or {}, env)
+            except Exception as error:
+                if not _load_error_exposes_relay_identifier(error, raw):
+                    raise
+            message = "invalid configuration value"
         raise ConfigError(message)
 
     @classmethod
@@ -1267,11 +1273,46 @@ class Config:
             replay=replay,
             secrets=secrets,
         )
+        if relays and config.owner.id == config.signal.account:
+            raise ConfigError("owner.id and signal.account must differ when a relay is configured")
         # Post-assembly on purpose: the two values it relates deliberately live in
         # different sections (the interval describes the server, the deadline
         # describes Henk), so neither section's builder can see both.
         _validate_liveness_ordering(config)
         return config
+
+
+def _load_error_exposes_relay_identifier(error: Exception, raw: Any) -> bool:
+    # Read the declared identifiers from YAML even if validation never reached
+    # the relay entry. Only explicit members are private at this boundary.
+    signal = raw.get("signal") if isinstance(raw, Mapping) else None
+    relays = signal.get("relays") if isinstance(signal, Mapping) else None
+    if not isinstance(relays, list):
+        return False
+    identifiers = set()
+    for entry in relays:
+        if not isinstance(entry, Mapping):
+            continue
+        members = entry.get("members")
+        values = [entry.get("group_id"), *(members if isinstance(members, list) else [])]
+        identifiers.update(value for value in values if isinstance(value, str) and value.strip())
+    if not identifiers:
+        return False
+
+    # A suppressed context remains accessible on the exception object.
+    pending: list[BaseException | None] = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        diagnostic = "".join(traceback.format_exception_only(current))
+        representation = repr(current)
+        if any(value in diagnostic or value in representation for value in identifiers):
+            return True
+        pending.extend((current.__cause__, current.__context__))
+    return False
 
 
 _RELAY_TIMING_FIELDS = (

@@ -7,11 +7,12 @@ import copy
 import logging
 from contextlib import aclosing
 
+import httpx
 import pytest
 
 from henk.channel import base
 from henk.channel.allowlist import AllowlistFilter
-from henk.channel.signal import SignalAdapter, SignalBridgeError
+from henk.channel.signal import SignalAdapter, SignalBridgeError, SignalCliRestBridge, _mint_sent_ref
 from henk.config import RelayConfig
 from tests.conftest import FakeBridge
 
@@ -36,7 +37,7 @@ def group_text(text=TEXT, *, sender=OWNER, group_id=GROUP_ID):
     return {
         "envelope": {
             "sourceUuid": sender,
-            "timestamp": MESSAGE_TS,
+            "timestamp": MESSAGE_TS + 70,
             "dataMessage": {
                 "message": text,
                 "timestamp": MESSAGE_TS,
@@ -429,3 +430,232 @@ def test_a_group_update_for_another_group_is_no_membership_notice():
     raw = group_text(None, group_id="g1")
     raw["envelope"]["dataMessage"]["groupInfo"]["type"] = "UPDATE"
     assert relay_adapter(FakeBridge())._convert(raw) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param('"' * 1800, "NotRelayable", id="quotes"),
+        pytest.param("a" * 1800, "RelayMessage", id="text-cap"),
+        pytest.param("a" * 1801, "NotRelayable", id="over-text-cap"),
+        pytest.param("🐑" * 425, "RelayMessage", id="1700-utf8-bytes"),
+    ],
+)
+def test_relay_text_must_fit_its_inbox_envelope(text, expected):
+    item = relay_adapter(FakeBridge())._convert(group_text(text))
+    assert_relay_type(item, expected)
+
+
+@pytest.mark.parametrize("sender_field", ["sourceUuid", "source"])
+@pytest.mark.parametrize(
+    "sender",
+    [
+        pytest.param({"text": TEXT, "emoji": EMOJI, "group": GROUP_ID}, id="object"),
+        pytest.param([TEXT, EMOJI, GROUP_ID], id="list"),
+    ],
+)
+@pytest.mark.parametrize("kind", ["text", "photo", "reaction"])
+def test_malformed_relay_group_sender_is_dropped_before_the_allowlist(
+    sender_field, sender, kind, caplog
+):
+    raw = group_reaction() if kind == "reaction" else group_text()
+    env = raw["envelope"]
+    if kind == "photo":
+        env["dataMessage"]["attachments"] = [{"contentType": "image/jpeg"}]
+    if sender_field == "source":
+        del env["sourceUuid"]
+    env[sender_field] = sender
+    adapter = relay_adapter(FakeBridge())
+
+    with caplog.at_level(logging.DEBUG):
+        item = adapter._convert(raw)
+        assert_dropped(item)
+
+    for record in caplog.records:
+        for canary in (TEXT, EMOJI, GROUP_ID):
+            assert canary not in record.getMessage()
+            assert canary not in repr(record.__dict__)
+    assert item is None
+    assert [(record.name, record.getMessage()) for record in caplog.records] == [
+        (SIGNAL_LOGGER, "dropped malformed Signal envelope"),
+    ]
+
+
+@pytest.mark.parametrize("send_kind", ["relay", "prompt"])
+async def test_successful_bridge_send_with_garbage_timestamp_stays_delivered(
+    send_kind, monkeypatch
+):
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json=[{"timestamp": "9" * 5000}])
+
+    bridge = SignalCliRestBridge(
+        "http://signal.invalid", ACCOUNT, send_timeout=5, open_timeout=5
+    )
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(
+        bridge, "_build_client", lambda: httpx.AsyncClient(transport=transport, timeout=5)
+    )
+    adapter = relay_adapter(bridge)
+
+    if send_kind == "relay":
+        assert await adapter.send_relay(TEXT) == (base.SendOutcome.DELIVERED, None)
+    else:
+        prompt = await adapter.send_prompt(base.ApprovalPrompt("Approve a test", "test", ()))
+        assert prompt == base.PromptSent(base.SendOutcome.DELIVERED, None)
+    assert [(request.method, request.url.path) for request in requests] == [("POST", "/v2/send")]
+
+
+def test_garbage_bridge_timestamp_cannot_mint_a_reference():
+    assert _mint_sent_ref("9" * 5000) is None
+
+
+async def test_acknowledge_refuses_a_garbage_timestamp_without_a_request():
+    bridge = FakeBridge()
+    assert await relay_adapter(bridge).acknowledge("9" * 5000) is False
+    assert bridge.ack_attempts == []
+
+
+def test_relay_configuration_preserves_malformed_dm_timestamp_behavior():
+    raw = group_text("direct question")
+    data = raw["envelope"]["dataMessage"]
+    del data["groupInfo"]
+    data["timestamp"] = "not-a-timestamp"
+    unconfigured = SignalAdapter(FakeBridge(), owner=OWNER, account=ACCOUNT)
+    with pytest.raises(ValueError) as expected:
+        unconfigured._convert(copy.deepcopy(raw))
+    with pytest.raises(type(expected.value)) as caught:
+        relay_adapter(FakeBridge())._convert(raw)
+    assert type(caught.value) is type(expected.value)
+
+
+def test_removed_owner_reaction_is_a_group_reaction_dropped_without_emoji(caplog):
+    adapter = relay_adapter(FakeBridge())
+    with caplog.at_level(logging.DEBUG):
+        item = adapter._convert(group_reaction(removed=True))
+        assert isinstance(item, base.InboundReaction)
+        assert item.is_group is True
+        assert item.removed is True
+        assert AllowlistFilter(OWNER).allows(item) is False
+
+    assert any(
+        record.name == "henk.channel.allowlist" and "dropped group reaction" in record.getMessage()
+        for record in caplog.records
+    )
+    assert all(EMOJI not in record.getMessage() for record in caplog.records)
+
+
+async def test_second_adapter_sends_only_to_its_own_configured_group():
+    second_group = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    bridge = FakeBridge()
+    first = relay_adapter(bridge)
+    second = SignalAdapter(
+        bridge,
+        owner=OWNER,
+        account=ACCOUNT,
+        relay=RelayConfig("pam", second_group, (OWNER,)),
+    )
+
+    assert (await first.send_relay("first adapter"))[0] is base.SendOutcome.DELIVERED
+    assert (await second.send_relay("second adapter"))[0] is base.SendOutcome.DELIVERED
+    assert [(call["recipient"], call["text"]) for call in bridge.send_attempts] == [
+        (GROUP_ID, "first adapter"),
+        (second_group, "second adapter"),
+    ]
+
+
+async def test_send_relay_without_a_relay_makes_no_bridge_request():
+    bridge = FakeBridge()
+    adapter = SignalAdapter(bridge, owner=OWNER, account=ACCOUNT)
+
+    assert await adapter.send_relay(TEXT) == (base.SendOutcome.FAILED, None)
+    assert bridge.send_attempts == []
+    assert bridge.ack_attempts == []
+
+
+async def test_partial_relay_send_returns_second_reference_and_logs_no_chunk_text(caplog):
+    first, second, third = "f1r5", "s3c0", "th1d"
+    bridge = FakeBridge()
+    bridge.send_results = [MESSAGE_TS, TARGET_TS]
+    bridge.send_faults = [None, None] + [SignalBridgeError(f"rejected {third}")] * 3
+    adapter = relay_adapter(bridge, safe_length=4, sleep=lambda _: asyncio.sleep(0))
+
+    with caplog.at_level(logging.DEBUG):
+        outcome, reference = await adapter.send_relay(first + second + third)
+
+    assert (outcome, reference) == (base.SendOutcome.PARTIAL, str(TARGET_TS))
+    assert bridge.sends == [(GROUP_ID, first), (GROUP_ID, second)]
+    assert [(call["recipient"], call["text"]) for call in bridge.send_attempts] == [
+        (GROUP_ID, first), (GROUP_ID, second), *([(GROUP_ID, third)] * 3),
+    ]
+    for record in caplog.records:
+        for text in (first, second, third):
+            assert text not in record.getMessage()
+            assert text not in repr(record.__dict__)
+
+
+async def test_direct_reply_waits_for_the_entire_relay_send():
+    relay_started = asyncio.Event()
+    release_relay = asyncio.Event()
+
+    class HoldingBridge(FakeBridge):
+        async def send(self, recipient, text, **kwargs):
+            sent = await super().send(recipient, text, **kwargs)
+            if (recipient, text) == (GROUP_ID, "aaaa"):
+                relay_started.set()
+                await release_relay.wait()
+            return sent
+
+    bridge = HoldingBridge()
+    adapter = relay_adapter(bridge, safe_length=4)
+    relay = asyncio.create_task(adapter.send_relay("aaaabbbb"))
+    reply = None
+    try:
+        await asyncio.wait_for(relay_started.wait(), 2)
+        reply = asyncio.create_task(adapter.send("ccccdddd"))
+        await asyncio.sleep(0)
+        assert bridge.sends == [(GROUP_ID, "aaaa")]
+        assert not reply.done()
+        release_relay.set()
+        (relay_outcome, _), direct_outcome = await asyncio.wait_for(
+            asyncio.gather(relay, reply), 2
+        )
+        assert direct_outcome is relay_outcome is base.SendOutcome.DELIVERED
+        assert bridge.sends == [
+            (GROUP_ID, "aaaa"),
+            (GROUP_ID, "bbbb"),
+            (OWNER, "cccc"),
+            (OWNER, "dddd"),
+        ]
+    finally:
+        tasks = [relay] if reply is None else [relay, reply]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.parametrize("source_uuid", [None, ""], ids=["null", "empty"])
+def test_an_absent_source_uuid_falls_back_to_source_as_ordinary_conversion_does(source_uuid):
+    raw = group_text()
+    raw["envelope"]["sourceUuid"] = source_uuid
+    raw["envelope"]["source"] = OWNER
+
+    assert_relay_type(relay_adapter(FakeBridge())._convert(raw), "RelayMessage")
+
+
+def test_a_null_sender_in_the_relay_group_is_no_relay_item_and_no_malformed_drop(caplog):
+    raw = group_text()
+    raw["envelope"]["sourceUuid"] = None
+    raw["envelope"]["source"] = None
+
+    with caplog.at_level(logging.DEBUG):
+        item = relay_adapter(FakeBridge())._convert(raw)
+
+    assert isinstance(item, base.InboundMessage)
+    assert item.is_group is True
+    assert AllowlistFilter(OWNER).allows(item) is False
+    assert all(
+        record.getMessage() != "dropped malformed Signal envelope" for record in caplog.records
+    )

@@ -178,6 +178,32 @@ def test_builder_refuses_an_oversized_serialized_body():
         relay.build_envelope(INBOX, KEY, ts=NOW, kind="text", text='"' * 1800)
 
 
+@pytest.mark.parametrize(
+    ("text", "fits"),
+    [
+        pytest.param('"' * 1800, False, id="quotes"),
+        pytest.param("a" * 1800, True, id="text-cap"),
+        pytest.param("a" * 1801, False, id="over-text-cap"),
+        pytest.param("🐑" * 425, True, id="1700-utf8-bytes"),
+        pytest.param("", False, id="empty"),
+        pytest.param("\x00" * 467 + "abc", True, id="body-cap"),
+        pytest.param("\x00" * 467 + "abcd", False, id="over-body-cap"),
+    ],
+)
+def test_inbox_text_fit_matches_built_and_serialized_envelope(text, fits):
+    relay = _relay()
+    assert relay.inbox_text_fits(text) is fits
+    # Budget for the longest decimal Signal timestamp as well as the UUID and MAC.
+    if fits:
+        built = relay.build_envelope(INBOX, KEY, ts=2**63 - 1, kind="text", text=text)
+        body = relay.serialize_envelope(built)
+        assert len(body.encode("utf-8")) <= 3000
+        assert json.loads(body)["text"] == text
+    else:
+        with pytest.raises(relay.EnvelopeError, match="^malformed$"):
+            relay.build_envelope(INBOX, KEY, ts=2**63 - 1, kind="text", text=text)
+
+
 def test_key_accepts_uppercase_and_surrounding_whitespace():
     relay = _relay()
     assert relay.parse_key("  " + VECTOR["key_hex"].upper() + "\n") == KEY

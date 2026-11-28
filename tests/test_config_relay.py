@@ -136,6 +136,59 @@ def test_yaml_syntax_error_reports_only_numeric_location(tmp_path):
         assert all(private not in output for output in rendered)
 
 
+@pytest.mark.parametrize(
+    "bad_value",
+    [pytest.param(GROUP_ID, id="group"), pytest.param("member-placeholder", id="member")],
+)
+def test_load_error_redacts_relay_identifiers_reused_as_invalid_settings(tmp_path, bad_value):
+    member = "member-placeholder"
+    raw = _raw_with_relays([_relay(members=[OWNER, member])])
+    raw["signal"]["send_timeout_seconds"] = bad_value
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    with pytest.raises(ConfigError) as caught:
+        Config.load(path, env={KEY_ENV: KEY_HEX})
+
+    error = caught.value
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    rendered = (str(error), repr(error), "".join(traceback.format_exception(error)))
+    for identifier in (GROUP_ID, OWNER, member):
+        assert all(identifier not in output for output in rendered)
+
+
+def test_load_preserves_an_unrelated_conversion_error_with_relay_configured(tmp_path):
+    raw = _raw_with_relays([_relay(members=[OWNER, OTHER_MEMBER])])
+    raw["signal"]["send_timeout_seconds"] = "bad-timeout"
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    with pytest.raises(ValueError) as caught:
+        Config.load(path, env={KEY_ENV: KEY_HEX})
+
+    assert type(caught.value) is ValueError
+    assert str(caught.value) == "could not convert string to float: 'bad-timeout'"
+
+
+@pytest.mark.parametrize("relay_enabled", [True, False], ids=["enabled", "disabled"])
+def test_owner_and_signal_account_must_differ_only_with_a_relay(tmp_path, relay_enabled):
+    raw = _raw_with_relays([_relay()]) if relay_enabled else _minimal_raw(OWNER)
+    raw["signal"]["account"] = OWNER
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    if relay_enabled:
+        with pytest.raises(ConfigError, match=r"owner\.id.*signal\.account") as caught:
+            Config.load(path, env={KEY_ENV: KEY_HEX})
+        assert OWNER not in str(caught.value)
+        assert GROUP_ID not in str(caught.value)
+    else:
+        config = Config.load(path, env={})
+        assert config.owner.id == config.signal.account == OWNER
+        assert config.signal.relays == ()
+
+
 def test_relay_entry_defaults_to_the_owner_and_the_specified_timings():
     config = Config.from_dict(_raw_with_relays([_relay()]), env={KEY_ENV: KEY_HEX})
     (relay,) = config.signal.relays

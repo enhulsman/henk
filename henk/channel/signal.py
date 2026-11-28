@@ -31,7 +31,7 @@ from henk.channel.base import (
     SendOutcome,
     split_message,
 )
-from henk.relay.envelope import MAX_TEXT_BYTES
+from henk.relay.envelope import inbox_text_fits
 
 if TYPE_CHECKING:
     from henk.config import RelayConfig
@@ -39,6 +39,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger("henk.channel.signal")
 
 _T = TypeVar("_T")
+_MAX_SIGNAL_TIMESTAMP = 2**63 - 1
+_MAX_TIMESTAMP_DIGITS = len(str(_MAX_SIGNAL_TIMESTAMP))
 
 #: The adapter's standing owner-facing notice for a reply that was cut off. Only
 #: correct for the reply path — a proactive send's notice is its caller's, since
@@ -453,12 +455,12 @@ class SignalAdapter:
         try:
             env = envelope.get("envelope", envelope)
             relay_item = self._convert_relay(env, self._relay.group_id)
-            if relay_item is not None:
-                return relay_item
-            return self._convert_inbound(env)
         except Exception:  # noqa: BLE001 - drop just this item without logging its content
             logger.warning("dropped malformed Signal envelope")
             return None
+        if relay_item is not None:
+            return relay_item
+        return self._convert_inbound(env)
 
     def _convert_relay(
         self, env: dict, group_id: str
@@ -480,11 +482,19 @@ class SignalAdapter:
         group = _group_info(data)
         if group.get("groupId") != group_id:
             return None
+        # JSON null counts as absent, as in the ordinary conversion; any other
+        # non-string sender is dropped here so it can never reach a log line.
+        sender = env.get("sourceUuid")
+        if sender is None or sender == "":
+            sender = env.get("source")
+            if sender is None:
+                sender = ""
+        if not isinstance(sender, str):
+            raise ValueError("invalid relay sender")
         update_type = group.get("type")
         if isinstance(update_type, str) and update_type == "UPDATE":
             return RelayMembershipChanged()
-        sender = env.get("sourceUuid") or env.get("source")
-        if not isinstance(sender, str) or not sender or sender != self._owner:
+        if not sender or sender != self._owner:
             return None
         if edit is not None:
             return NotRelayable()
@@ -502,8 +512,7 @@ class SignalAdapter:
             or data.get("sticker") is not None
             or data.get("remoteDelete") is not None
             or not isinstance(body, str)
-            or not body
-            or len(body.encode("utf-8")) > MAX_TEXT_BYTES
+            or not inbox_text_fits(body)
         ):
             return NotRelayable()
         timestamp = _relay_timestamp(env, data)
@@ -601,7 +610,7 @@ def _relay_timestamp(env: dict, data: dict) -> int:
         timestamp = env.get("timestamp")
     if timestamp is None:
         return 0
-    if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp < 0:
+    if type(timestamp) is not int or not 0 <= timestamp <= _MAX_SIGNAL_TIMESTAMP:
         raise ValueError("invalid relay timestamp")
     return timestamp
 
@@ -614,7 +623,7 @@ def _mint_channel_ref(raw_ts: object) -> str | None:
     Only an integer is minted: the bridge reports milliseconds as a JSON integer,
     and anything else is not something a receipt could name exactly.
     """
-    if isinstance(raw_ts, bool) or not isinstance(raw_ts, int) or raw_ts <= 0:
+    if type(raw_ts) is not int or not 0 < raw_ts <= _MAX_SIGNAL_TIMESTAMP:
         return None
     return str(raw_ts)
 
@@ -635,14 +644,13 @@ def _sent_timestamp(raw: object) -> int | None:
     """A sent timestamp as a positive int, whatever JSON type carried it.
 
     The bridge reports a send response's timestamp as a JSON string and a
-    reaction's target as an integer. Only a positive integer, or a string of ASCII
-    digits naming one exactly, is accepted: anything else (absent, a bool, a
-    float, a sign, padding) is ``None``.
+    reaction's target as an integer. Both forms must represent a positive
+    64-bit Signal timestamp.
     """
     if isinstance(raw, bool):
         return None
     if isinstance(raw, int):
-        return raw if raw > 0 else None
+        return raw if 0 < raw <= _MAX_SIGNAL_TIMESTAMP else None
     if isinstance(raw, str):
         return _parse_channel_ref(raw)
     return None
@@ -656,12 +664,15 @@ def _parse_channel_ref(channel_ref: object) -> int | None:
     a sign, underscores, non-ASCII digits, leading zeros) is refused without a
     bridge request rather than sent as a receipt for some other message.
     """
-    if not isinstance(channel_ref, str) or not channel_ref.isascii():
-        return None
-    if not channel_ref.isdigit():
+    if (
+        not isinstance(channel_ref, str)
+        or len(channel_ref) > _MAX_TIMESTAMP_DIGITS
+        or not channel_ref.isascii()
+        or not channel_ref.isdigit()
+    ):
         return None
     value = int(channel_ref)
-    if value <= 0 or str(value) != channel_ref:
+    if not 0 < value <= _MAX_SIGNAL_TIMESTAMP or str(value) != channel_ref:
         return None
     return value
 

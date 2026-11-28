@@ -169,6 +169,22 @@ def serialize_envelope(envelope: RelayEnvelope) -> str:
     return body
 
 
+def inbox_text_fits(text: str) -> bool:
+    """Check both wire limits for an inbox text without a signing key."""
+    try:
+        if not 1 <= len(_utf8(text)) <= MAX_TEXT_BYTES:
+            return False
+        # A UUID and MAC always have these widths. Signal timestamps are
+        # signed 64-bit milliseconds, so budget for the longest positive one.
+        serialize_envelope(RelayEnvelope(
+            v=1, id="00000000-0000-4000-8000-000000000000", ts=2**63 - 1,
+            kind="text", text=text, ref="", part=(1, 1), mac="0" * 64,
+        ))
+    except EnvelopeError:
+        return False
+    return True
+
+
 def _reject_json_constant(_value: str) -> None:
     raise EnvelopeError("malformed")
 
