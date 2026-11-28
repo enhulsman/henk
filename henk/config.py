@@ -10,7 +10,6 @@ from __future__ import annotations
 import dataclasses
 import math
 import os
-import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
@@ -1287,16 +1286,12 @@ def _load_error_exposes_relay_identifier(error: Exception, raw: Any) -> bool:
     # the relay entry. Only explicit members are private at this boundary.
     signal = raw.get("signal") if isinstance(raw, Mapping) else None
     relays = signal.get("relays") if isinstance(signal, Mapping) else None
-    if not isinstance(relays, list):
-        return False
-    identifiers = set()
-    for entry in relays:
-        if not isinstance(entry, Mapping):
-            continue
-        members = entry.get("members")
-        values = [entry.get("group_id"), *(members if isinstance(members, list) else [])]
-        identifiers.update(value for value in values if isinstance(value, str) and value.strip())
-    if not identifiers:
+    spellings = {
+        spelling
+        for value in _raw_relay_identifiers(relays)
+        for spelling in (value, repr(value)[1:-1], ascii(value)[1:-1])
+    }
+    if not spellings:
         return False
 
     # A suppressed context remains accessible on the exception object.
@@ -1307,12 +1302,38 @@ def _load_error_exposes_relay_identifier(error: Exception, raw: Any) -> bool:
         if current is None or id(current) in seen:
             continue
         seen.add(id(current))
-        diagnostic = "".join(traceback.format_exception_only(current))
-        representation = repr(current)
-        if any(value in diagnostic or value in representation for value in identifiers):
+        diagnostic = str(current)
+        arguments = repr(current.args)
+        if any(value in diagnostic or value in arguments for value in spellings):
             return True
         pending.extend((current.__cause__, current.__context__))
     return False
+
+
+def _raw_relay_identifiers(relays: Any) -> set[str]:
+    """Find explicit identifiers even when the relay settings have the wrong shape."""
+    identifiers: set[str] = set()
+    pending = [relays]
+    seen: set[int] = set()
+    while pending:
+        entry = pending.pop()
+        if id(entry) in seen:
+            continue
+        seen.add(id(entry))  # YAML aliases may refer to an enclosing container.
+        if isinstance(entry, list):
+            pending.extend(entry)
+        elif isinstance(entry, Mapping):
+            pending.extend(entry.values())
+            group_id = entry.get("group_id")
+            if isinstance(group_id, str) and group_id:
+                identifiers.add(group_id)
+            members = entry.get("members")
+            if isinstance(members, Mapping):
+                members = members.values()
+            elif not isinstance(members, list):
+                members = (members,)
+            identifiers.update(member for member in members if isinstance(member, str) and member)
+    return identifiers
 
 
 _RELAY_TIMING_FIELDS = (

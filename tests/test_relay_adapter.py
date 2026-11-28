@@ -79,6 +79,17 @@ def assert_dropped(item, owner=OWNER):
         assert AllowlistFilter(owner).allows(item) is False
 
 
+def assert_malformed_drop(item, caplog, *canaries):
+    assert item is None
+    assert [(record.name, record.getMessage()) for record in caplog.records] == [
+        (SIGNAL_LOGGER, "dropped malformed Signal envelope"),
+    ]
+    for record in caplog.records:
+        for canary in canaries:
+            assert canary not in record.getMessage()
+            assert canary not in repr(record.__dict__)
+
+
 async def test_owner_group_text_yields_a_relay_message_only():
     bridge = FakeBridge([group_text()], hold_open=True)
     adapter = relay_adapter(bridge)
@@ -446,6 +457,40 @@ def test_relay_text_must_fit_its_inbox_envelope(text, expected):
     assert_relay_type(item, expected)
 
 
+@pytest.mark.parametrize("text", ["a" * 1800, "🐑" * 425], ids=["text-cap", "emoji"])
+def test_accepted_relay_text_arrives_whole(text):
+    item = relay_adapter(FakeBridge())._convert(group_text(text))
+    assert_relay_type(item, "RelayMessage")
+    assert item.text == text
+
+
+@pytest.mark.parametrize("relay_shape", ["dataMessage", "editMessage"])
+@pytest.mark.parametrize("same_text", [True, False], ids=["same-text", "different-texts"])
+def test_conflicting_relay_message_shapes_are_dropped(relay_shape, same_text, caplog):
+    direct_text = f"{TEXT} {EMOJI}"
+    edit_text = direct_text if same_text else "distinct edit text canary"
+    raw = group_text(direct_text)
+    env = raw["envelope"]
+    data = env["dataMessage"]
+    edit_data = {**data, "message": edit_text}
+    direct_data = data if relay_shape == "editMessage" else edit_data
+    del direct_data["groupInfo"]
+    env["editMessage"] = {"targetSentTimestamp": TARGET_TS, "dataMessage": edit_data}
+
+    unconfigured = SignalAdapter(FakeBridge(), owner=OWNER, account=ACCOUNT)
+    assert unconfigured._convert(copy.deepcopy(raw)) == base.InboundMessage(
+        sender=OWNER,
+        text=direct_text,
+        timestamp=MESSAGE_TS / 1000.0,
+        is_group=relay_shape == "dataMessage",
+        channel_ref=str(MESSAGE_TS),
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        item = relay_adapter(FakeBridge())._convert(raw)
+    assert_malformed_drop(item, caplog, TEXT, edit_text, EMOJI, GROUP_ID)
+
+
 @pytest.mark.parametrize("sender_field", ["sourceUuid", "source"])
 @pytest.mark.parametrize(
     "sender",
@@ -481,14 +526,27 @@ def test_malformed_relay_group_sender_is_dropped_before_the_allowlist(
     ]
 
 
+@pytest.mark.parametrize("sender", [False, 0, [], {}], ids=["false", "zero", "list", "object"])
+def test_falsy_malformed_source_uuid_cannot_fall_back_to_owner(sender, caplog):
+    raw = group_text()
+    raw["envelope"].update(sourceUuid=sender, source=OWNER)
+
+    with caplog.at_level(logging.DEBUG):
+        item = relay_adapter(FakeBridge())._convert(raw)
+    assert_malformed_drop(item, caplog, TEXT, GROUP_ID)
+
+
 @pytest.mark.parametrize("send_kind", ["relay", "prompt"])
+@pytest.mark.parametrize("body_kind", ["long-timestamp", "nested-array"])
 async def test_successful_bridge_send_with_garbage_timestamp_stays_delivered(
-    send_kind, monkeypatch
+    send_kind, body_kind, monkeypatch
 ):
     requests = []
 
     def respond(request):
         requests.append(request)
+        if body_kind == "nested-array":
+            return httpx.Response(200, content="[" * 10_000 + "0" + "]" * 10_000)
         return httpx.Response(200, json=[{"timestamp": "9" * 5000}])
 
     bridge = SignalCliRestBridge(
@@ -518,17 +576,90 @@ async def test_acknowledge_refuses_a_garbage_timestamp_without_a_request():
     assert bridge.ack_attempts == []
 
 
-def test_relay_configuration_preserves_malformed_dm_timestamp_behavior():
-    raw = group_text("direct question")
-    data = raw["envelope"]["dataMessage"]
-    del data["groupInfo"]
-    data["timestamp"] = "not-a-timestamp"
+@pytest.mark.parametrize("group_id", [None, "g1"], ids=["direct", "other-group"])
+@pytest.mark.parametrize("field", ["message", "envelope"])
+@pytest.mark.parametrize("bad_timestamp", ["not-a-timestamp", GROUP_ID, TEXT], ids=[
+    "invalid", "group-id", "text",
+])
+def test_relay_configuration_preserves_malformed_dm_timestamp_behavior(
+    group_id, field, bad_timestamp
+):
+    raw = group_text("direct question", group_id=group_id)
+    env = raw["envelope"]
+    data = env["dataMessage"]
+    if group_id is None:
+        del data["groupInfo"]
+    if field == "envelope":
+        del data["timestamp"]
+        env["timestamp"] = bad_timestamp
+    else:
+        data["timestamp"] = bad_timestamp
     unconfigured = SignalAdapter(FakeBridge(), owner=OWNER, account=ACCOUNT)
     with pytest.raises(ValueError) as expected:
         unconfigured._convert(copy.deepcopy(raw))
     with pytest.raises(type(expected.value)) as caught:
         relay_adapter(FakeBridge())._convert(raw)
     assert type(caught.value) is type(expected.value)
+    assert str(caught.value) == str(expected.value)
+
+
+@pytest.mark.parametrize("kind", ["non-owner-text", "removed-owner-reaction"])
+@pytest.mark.parametrize("field", ["message", "envelope"])
+@pytest.mark.parametrize("bad_timestamp", [GROUP_ID, TEXT], ids=["group-id", "text"])
+def test_unclaimed_relay_group_conversion_errors_are_dropped(
+    kind, field, bad_timestamp, caplog, monkeypatch
+):
+    is_reaction = kind == "removed-owner-reaction"
+    raw = group_reaction(removed=True) if is_reaction else group_text(sender=STRANGER)
+    adapter = relay_adapter(FakeBridge())
+    well_formed = adapter._convert(copy.deepcopy(raw))
+    assert isinstance(well_formed, base.InboundReaction if is_reaction else base.InboundMessage)
+    assert well_formed.is_group is True
+    assert AllowlistFilter(OWNER).allows(well_formed) is False
+    caplog.clear()
+
+    env = raw["envelope"]
+    data = env["dataMessage"]
+    if field == "envelope":
+        del data["timestamp"]
+        env["timestamp"] = bad_timestamp
+    else:
+        data["timestamp"] = bad_timestamp
+    reaction_attempts = []
+    if is_reaction:
+        # Ordinary reactions ignore these timestamps. Inject the same conversion
+        # failure as for text at the ordinary reaction boundary.
+        def read_reaction_timestamp(env, data, reaction):
+            timestamp = data.get("timestamp") or env["timestamp"]
+            reaction_attempts.append(timestamp)
+            float(timestamp)
+            pytest.fail("expected an invalid timestamp")
+
+        monkeypatch.setattr(adapter, "_convert_reaction", read_reaction_timestamp)
+
+    with caplog.at_level(logging.DEBUG):
+        item = adapter._convert(raw)
+    assert_malformed_drop(item, caplog, GROUP_ID, TEXT, EMOJI)
+    if is_reaction:
+        assert reaction_attempts == [bad_timestamp]
+
+
+@pytest.mark.parametrize(("timestamp", "reference"), [
+    (2**63 - 1, str(2**63 - 1)),
+    (2**63, None),
+], ids=["maximum", "above-maximum"])
+def test_inbound_reference_range_with_no_relay(timestamp, reference):
+    raw = group_text("direct question")
+    data = raw["envelope"]["dataMessage"]
+    del data["groupInfo"]
+    data["timestamp"] = timestamp
+
+    adapter = SignalAdapter(FakeBridge(), owner=OWNER, account=ACCOUNT)
+    item = adapter._convert(raw)
+
+    assert isinstance(item, base.InboundMessage)
+    assert item.is_group is False
+    assert item.channel_ref == reference
 
 
 def test_removed_owner_reaction_is_a_group_reaction_dropped_without_emoji(caplog):
@@ -659,3 +790,44 @@ def test_a_null_sender_in_the_relay_group_is_no_relay_item_and_no_malformed_drop
     assert all(
         record.getMessage() != "dropped malformed Signal envelope" for record in caplog.records
     )
+
+
+def test_an_edit_beside_a_null_data_message_is_still_a_not_relayable_notice():
+    raw = _as_edit(group_text())
+    raw["envelope"]["dataMessage"] = None
+    assert_not_relayable(raw)
+
+
+def test_a_null_edit_member_beside_a_relay_group_text_is_still_a_relay_message():
+    raw = group_text()
+    raw["envelope"]["editMessage"] = None
+    assert_relay_type(relay_adapter(FakeBridge())._convert(raw), "RelayMessage")
+
+
+@pytest.mark.parametrize("direct_shape", ["dataMessage", "editMessage"])
+def test_a_direct_message_beside_a_relay_group_sync_copy_is_dropped(direct_shape, caplog):
+    raw = group_text()
+    env = raw["envelope"]
+    data = env.pop("dataMessage")
+    env["syncMessage"] = {"sentMessage": copy.deepcopy(data)}
+    del data["groupInfo"]
+    if direct_shape == "dataMessage":
+        env["dataMessage"] = data
+    else:
+        env["editMessage"] = {"targetSentTimestamp": TARGET_TS, "dataMessage": data}
+
+    with caplog.at_level(logging.DEBUG):
+        item = relay_adapter(FakeBridge())._convert(raw)
+    assert_malformed_drop(item, caplog, TEXT, GROUP_ID)
+
+
+def test_a_relay_group_text_beside_a_direct_sync_copy_is_dropped(caplog):
+    raw = group_text()
+    env = raw["envelope"]
+    sent = copy.deepcopy(env["dataMessage"])
+    del sent["groupInfo"]
+    env["syncMessage"] = {"sentMessage": sent}
+
+    with caplog.at_level(logging.DEBUG):
+        item = relay_adapter(FakeBridge())._convert(raw)
+    assert_malformed_drop(item, caplog, TEXT, GROUP_ID)

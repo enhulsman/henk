@@ -158,8 +158,42 @@ def test_load_error_redacts_relay_identifiers_reused_as_invalid_settings(tmp_pat
         assert all(identifier not in output for output in rendered)
 
 
-def test_load_preserves_an_unrelated_conversion_error_with_relay_configured(tmp_path):
-    raw = _raw_with_relays([_relay(members=[OWNER, OTHER_MEMBER])])
+@pytest.mark.parametrize("shape", ["entry-mapping", "named-mapping", "nested-member-mapping", "escaped-member"])
+def test_load_error_redacts_relay_identifiers_from_raw_yaml_shapes(tmp_path, shape):
+    member = 'member canary\n"quoted"' if shape == "escaped-member" else "member-placeholder"
+    entry = _relay(members=[OWNER, member])
+    if shape == "entry-mapping":
+        raw = _raw_with_relays(entry)
+    elif shape == "named-mapping":
+        raw = _raw_with_relays({"pam": entry})
+    elif shape == "nested-member-mapping":
+        raw = _raw_with_relays({"pam": [_relay(members={"first": member})]})
+    else:
+        raw = _raw_with_relays([entry])
+
+    if shape == "escaped-member":
+        raw["signal"]["send_timeout_seconds"] = member
+    else:
+        invalid = member if shape == "nested-member-mapping" else GROUP_ID
+        raw["events"] = {"debounce_seconds": invalid}
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    with pytest.raises(ConfigError) as caught:
+        Config.load(path, env={KEY_ENV: KEY_HEX})
+
+    error = caught.value
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    rendered = (str(error), repr(error), "".join(traceback.format_exception(error)))
+    for identifier in (GROUP_ID, OWNER, member):
+        for spelling in (identifier, repr(identifier)[1:-1], ascii(identifier)[1:-1]):
+            assert all(spelling not in output for output in rendered)
+
+
+@pytest.mark.parametrize("member", [OTHER_MEMBER, "ValueError"], ids=["ordinary-member", "type-name"])
+def test_load_preserves_an_unrelated_conversion_error_with_relay_configured(tmp_path, member):
+    raw = _raw_with_relays([_relay(members=[OWNER, member])])
     raw["signal"]["send_timeout_seconds"] = "bad-timeout"
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(raw), encoding="utf-8")

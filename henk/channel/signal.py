@@ -450,38 +450,46 @@ class SignalAdapter:
         With a relay configured, check the group before ordinary inbound
         conversion. A malformed item must leave the receive loop running.
         """
-        if self._relay is None:
-            return self._convert_inbound(envelope.get("envelope", envelope))
+        env = envelope.get("envelope", envelope)
+        if self._relay is None or not isinstance(env, dict):
+            return self._convert_inbound(env)
+
         try:
-            env = envelope.get("envelope", envelope)
-            relay_item = self._convert_relay(env, self._relay.group_id)
+            group_id = self._relay.group_id
+            data = env.get("dataMessage")
+            edit = env.get("editMessage")
+            edited_data = edit.get("dataMessage") if isinstance(edit, dict) else None
+            sync = env.get("syncMessage")
+            sent = sync.get("sentMessage") if isinstance(sync, dict) else None
+            # One envelope carries one message shape; JSON null counts as absent.
+            # Two shapes of which any names the relay group is malformed, so a
+            # relay-group text can never ride along with a direct message.
+            if sum(shape is not None for shape in (data, edit, sync)) > 1:
+                for message in (data, edited_data, sent):
+                    group = message.get("groupInfo") if isinstance(message, dict) else None
+                    if isinstance(group, dict) and group.get("groupId") == group_id:
+                        raise ValueError("conflicting relay message shapes")
+
+            if data is None:
+                data = edited_data
+            if isinstance(data, dict):
+                group = _group_info(data)
+                if group.get("groupId") == group_id:
+                    relay_item = self._convert_relay(env, data, group)
+                    if relay_item is not None:
+                        return relay_item
+                    return self._convert_inbound(env)
+            elif isinstance(sent, dict) and _group_info(sent).get("groupId") == group_id:
+                logger.info("dropped relay group sync copy")
         except Exception:  # noqa: BLE001 - drop just this item without logging its content
             logger.warning("dropped malformed Signal envelope")
             return None
-        if relay_item is not None:
-            return relay_item
         return self._convert_inbound(env)
 
     def _convert_relay(
-        self, env: dict, group_id: str
+        self, env: dict, data: dict, group: dict
     ) -> RelayMessage | RelayReaction | NotRelayable | RelayMembershipChanged | None:
-        """Return a relay item, or leave ordinary conversion to the caller."""
-        if not isinstance(env, dict):
-            raise ValueError("invalid envelope")
-        data = env.get("dataMessage")
-        edit = env.get("editMessage")
-        if data is None and isinstance(edit, dict):
-            data = edit.get("dataMessage")
-        if not isinstance(data, dict):
-            sync = env.get("syncMessage")
-            sent = sync.get("sentMessage") if isinstance(sync, dict) else None
-            if isinstance(sent, dict) and _group_info(sent).get("groupId") == group_id:
-                logger.info("dropped relay group sync copy")
-            return None
-
-        group = _group_info(data)
-        if group.get("groupId") != group_id:
-            return None
+        """Convert a message in the configured group if the relay claims it."""
         # JSON null counts as absent, as in the ordinary conversion; any other
         # non-string sender is dropped here so it can never reach a log line.
         sender = env.get("sourceUuid")
@@ -496,7 +504,7 @@ class SignalAdapter:
             return RelayMembershipChanged()
         if not sender or sender != self._owner:
             return None
-        if edit is not None:
+        if env.get("editMessage") is not None:
             return NotRelayable()
         reaction = data.get("reaction")
         if reaction is not None:
@@ -616,12 +624,10 @@ def _relay_timestamp(env: dict, data: dict) -> int:
 
 
 def _mint_channel_ref(raw_ts: object) -> str | None:
-    """The message's sender timestamp as a decimal string, which a receipt names.
+    """The message's positive signed 64-bit Signal timestamp as a decimal string.
 
-    ``None`` for a timestamp-less (absent or zero) envelope rather than ``"0"``,
-    which the receipt endpoint would reject on every such message (design D2).
-    Only an integer is minted: the bridge reports milliseconds as a JSON integer,
-    and anything else is not something a receipt could name exactly.
+    The bridge reports milliseconds as a JSON integer. Values outside this range,
+    including absent or zero timestamps, cannot mint a receipt reference (design D2).
     """
     if type(raw_ts) is not int or not 0 < raw_ts <= _MAX_SIGNAL_TIMESTAMP:
         return None
@@ -918,7 +924,7 @@ def _response_timestamp(response) -> int | None:
     """
     try:
         body = response.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if isinstance(body, list):
         if len(body) != 1:
