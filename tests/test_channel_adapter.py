@@ -348,6 +348,7 @@ MUST_SCAN = [
     Path("henk/relay/__init__.py"),
     Path("henk/relay/envelope.py"),
     Path("henk/relay/guard.py"),
+    Path("henk/relay/inbound.py"),
 ]
 
 

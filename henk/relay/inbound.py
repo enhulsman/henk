@@ -1,0 +1,226 @@
+"""Publish the dispatcher's inbound relay queue and send its fixed notices."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from time import monotonic
+from typing import Literal, Protocol
+
+import httpx
+
+from henk.app import MatchedRelayReaction, RelayQueue
+from henk.audit.logger import AuditLog
+from henk.audit.relay import RelayReceipts
+from henk.channel.base import NotRelayable, RelayMessage, SendOutcome
+from henk.relay.envelope import INBOX, EnvelopeError, build_envelope, serialize_envelope
+
+logger = logging.getLogger(__name__)
+
+_MAX_WAIT = 600
+_MAX_BACKOFF = 30
+_Notice = Literal["not_passed", "lost"]
+_NOTICES: dict[_Notice, tuple[str, int]] = {
+    "not_passed": (
+        "Not passed to Pam: I only pass plain text up to about 1,800 characters. "
+        "Send it again as text, in shorter pieces.",
+        60,
+    ),
+    "lost": (
+        "One message could not be passed to Pam and is lost. Send it again later.",
+        600,
+    ),
+}
+
+
+class _RelayChannel(Protocol):
+    async def send_relay(self, text: str) -> tuple[SendOutcome, str | None]: ...
+
+
+class _InboundReceipts(RelayReceipts):
+    """Schedule a notice for losses recorded by either the dispatcher or the worker."""
+
+    def __init__(self, audit: AuditLog | None, on_loss: Callable[[], None]) -> None:
+        super().__init__(audit)
+        self._on_loss = on_loss
+
+    def inbound(
+        self,
+        *,
+        outcome: str,
+        envelope_id: str | None = None,
+        kind: str | None = None,
+        ref: str | None = None,
+        byte_length: int | None = None,
+    ) -> bool:
+        written = super().inbound(
+            outcome=outcome, envelope_id=envelope_id, kind=kind, ref=ref,
+            byte_length=byte_length,
+        )
+        if outcome == "lost":
+            self._on_loss()
+        return written
+
+
+class InboundRelay:
+    """One publisher for the bounded queue owned by Dispatcher."""
+
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        channel: _RelayChannel,
+        *,
+        base_url: str,
+        token: str,
+        key: bytes,
+        audit: AuditLog | None,
+        timeout: float = 10.0,
+        clock: Callable[[], float] = monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        if not isinstance(key, bytes) or len(key) != 32:
+            raise ValueError("invalid relay key")
+        self._client = client
+        self._channel = channel
+        self._url = f"{base_url.rstrip('/')}/{INBOX}"
+        self._headers = {"Authorization": f"Bearer {token}"} if token else {}
+        self._key = key
+        self._timeout = timeout
+        self._clock = clock
+        self._sleep = sleep
+        self._notice_tasks: dict[_Notice, asyncio.Task[None]] = {}
+        self._last_notice: dict[_Notice, float] = {}
+        self.receipts: RelayReceipts = _InboundReceipts(
+            audit, lambda: self._schedule_notice("lost")
+        )
+
+    def not_relayable(self, item: NotRelayable) -> None:
+        """Record a refusal synchronously and schedule its fixed group line."""
+        self.receipts.inbound(outcome="not_relayed")
+        self._schedule_notice("not_passed")
+
+    async def run(self, queue: RelayQueue) -> None:
+        """Drain in order until cancelled. Stop intake before cancelling this worker."""
+        try:
+            while True:
+                item, waited = await queue.get_waited()
+                try:
+                    if isinstance(item, MatchedRelayReaction):
+                        self._record_unimplemented_reaction(item)
+                    else:
+                        await self._publish_text(item, waited)
+                finally:
+                    queue.task_done()
+        finally:
+            self._discard_waiting(queue)
+            await asyncio.gather(*self._notice_tasks.values())
+
+    async def _publish_text(self, item: RelayMessage, waited: float) -> None:
+        # The hold counts from arrival at Henk: `waited` is the time the item
+        # spent in the queue, behind the head included. The Signal timestamp
+        # plays no part, so late delivery or a phone clock that is off costs
+        # no waiting time.
+        if waited >= _MAX_WAIT:
+            self._record_lost_text(item)
+            return
+        deadline = self._clock() + _MAX_WAIT - waited
+
+        try:
+            envelope = build_envelope(INBOX, self._key, ts=item.timestamp, kind="text", text=item.text)
+            body = serialize_envelope(envelope).encode("utf-8")
+        except EnvelopeError:
+            self.not_relayable(NotRelayable())
+            return
+
+        try:
+            published = await self._publish_until(body, deadline)
+        except asyncio.CancelledError:
+            self._record_lost_text(item, envelope.id)
+            raise
+
+        if published:
+            self.receipts.inbound(
+                outcome="published", envelope_id=envelope.id, kind="text",
+                byte_length=len(item.text.encode("utf-8")),
+            )
+        else:
+            self._record_lost_text(item, envelope.id)
+
+    async def _publish_until(self, body: bytes, deadline: float) -> bool:
+        backoff = 1.0
+        said = False
+        while (remaining := deadline - self._clock()) > 0:
+            try:
+                async with asyncio.timeout(remaining):
+                    response = await self._client.post(
+                        self._url, content=body, headers=self._headers,
+                        timeout=self._timeout, follow_redirects=False,
+                    )
+                    response.raise_for_status()
+            except Exception as exc:  # noqa: BLE001
+                # Transport exceptions may include the request or response body:
+                # say why once per message, by status or class alone.
+                if not said:
+                    said = True
+                    if isinstance(exc, httpx.HTTPStatusError):
+                        reason = f"HTTP {exc.response.status_code}"
+                    else:
+                        reason = type(exc).__name__
+                    logger.warning("inbound Pam relay publish failed, retrying (%s)", reason)
+            else:
+                return True
+
+            remaining = deadline - self._clock()
+            if remaining > 0:
+                await self._sleep(min(backoff, remaining))
+            backoff = min(2 * backoff, _MAX_BACKOFF)
+        return False
+
+    def _discard_waiting(self, queue: RelayQueue) -> None:
+        while True:
+            try:
+                item = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            try:
+                if isinstance(item, MatchedRelayReaction):
+                    self._record_unimplemented_reaction(item)
+                else:
+                    self._record_lost_text(item)
+            finally:
+                queue.task_done()
+
+    def _record_lost_text(self, item: RelayMessage, envelope_id: str | None = None) -> None:
+        logger.warning("inbound Pam relay text lost")
+        self.receipts.inbound(
+            outcome="lost", envelope_id=envelope_id, kind="text",
+            byte_length=len(item.text.encode("utf-8")),
+        )
+
+    def _record_unimplemented_reaction(self, item: MatchedRelayReaction) -> None:
+        """Record matched reactions as lost until the reaction publisher lands."""
+        logger.warning("inbound Pam relay reaction lost")
+        self.receipts.inbound(outcome="lost", kind="reaction", ref=item.ref)
+
+    def _schedule_notice(self, line: _Notice) -> None:
+        pending = self._notice_tasks.get(line)
+        if pending is not None and not pending.done():
+            return
+        _, interval = _NOTICES[line]
+        last = self._last_notice.get(line)
+        if last is None or self._clock() - last >= interval:
+            self._notice_tasks[line] = asyncio.create_task(self._send_notice(line))
+
+    async def _send_notice(self, line: _Notice) -> None:
+        text, _ = _NOTICES[line]
+        self._last_notice[line] = self._clock()
+        try:
+            outcome, _ = await self._channel.send_relay(text)
+        except Exception:
+            outcome = SendOutcome.FAILED
+        if outcome is not SendOutcome.DELIVERED:
+            logger.warning("inbound Pam relay notice failed (%s)", line)
+        self.receipts.notice(
+            line=line, outcome="sent" if outcome is SendOutcome.DELIVERED else "failed",
+        )

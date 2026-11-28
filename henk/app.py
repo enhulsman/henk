@@ -25,7 +25,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
+from time import monotonic
 from typing import Protocol
 
 from henk.agent.core import AgentCore
@@ -54,6 +57,36 @@ class MatchedRelayReaction:
 
     reaction: RelayReaction
     ref: str
+
+
+class RelayQueue(asyncio.Queue[RelayMessage | MatchedRelayReaction]):
+    """The bounded relay queue, which remembers when each waiting item arrived.
+
+    The ten-minute hold counts from arrival at Henk. The Signal timestamp cannot
+    stand in for it: a message delivered late, or a phone clock that is off,
+    would be declared lost with ntfy healthy. The stamp is taken in the queue's
+    own put and get hooks, so it follows the item whichever way it is put or
+    taken, and a refused put leaves none behind.
+    """
+
+    def __init__(self, maxsize: int, *, clock: Callable[[], float] = monotonic) -> None:
+        super().__init__(maxsize)
+        self._clock = clock
+        self._arrived: deque[float] = deque()
+        self._last_arrived = 0.0
+
+    def _put(self, item: RelayMessage | MatchedRelayReaction) -> None:
+        super()._put(item)
+        self._arrived.append(self._clock())
+
+    def _get(self) -> RelayMessage | MatchedRelayReaction:
+        self._last_arrived = self._arrived.popleft()
+        return super()._get()
+
+    async def get_waited(self) -> tuple[RelayMessage | MatchedRelayReaction, float]:
+        """The next item and the seconds it has waited. For the one worker only."""
+        item = await self.get()
+        return item, max(0.0, self._clock() - self._last_arrived)
 
 
 class RelayDispatch(Protocol):
@@ -92,9 +125,7 @@ class Dispatcher:
         # routing is exactly as before.
         self._acknowledgement = acknowledgement
         self._relay = relay
-        self.relay_queue = asyncio.Queue[RelayMessage | MatchedRelayReaction](
-            maxsize=_RELAY_QUEUE_LIMIT
-        )
+        self.relay_queue = RelayQueue(_RELAY_QUEUE_LIMIT)
 
     async def on_inbound(self, message: InboundMessage | InboundReaction | _RelayItem) -> None:
         if isinstance(message, _RelayItem):

@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from henk.agent.commands import OwnerCommands
-from henk.app import App, Dispatcher
+from henk.app import App, Dispatcher, RelayQueue
 from henk.audit import AuditLog, RelayReceipts, read_audit_records
 from henk.channel.allowlist import AllowlistFilter
 from henk.channel.base import (
@@ -304,3 +304,53 @@ async def test_relay_item_without_collaborator_is_logged_and_dropped(wire, caplo
     assert GROUP_TEXT not in caplog.text
     assert THUMBS_UP not in caplog.text
     assert SIGNAL_REF not in caplog.text
+
+
+# --- The queue knows how long each item has waited -------------------------
+# The ten-minute hold counts from arrival at Henk. The Signal timestamp cannot
+# stand in for it: a message delivered late, or a phone clock that is off, would
+# be declared lost with ntfy healthy.
+
+
+async def test_relay_queue_reports_how_long_each_item_waited():
+    now = [0.0]
+    queue = RelayQueue(maxsize=2, clock=lambda: now[0])
+    first, second = _message("first"), _message("second")
+    queue.put_nowait(first)
+    now[0] = 3.0
+    queue.put_nowait(second)
+    with pytest.raises(asyncio.QueueFull):
+        queue.put_nowait(_message("refused"))
+    now[0] = 10.0
+    assert await queue.get_waited() == (first, 10.0)
+    now[0] = 11.0
+    # A refused put leaves no stamp behind: the second item keeps its own.
+    assert await queue.get_waited() == (second, 8.0)
+
+    queue.put_nowait(first)
+    now[0] = 15.0
+    # A plain get drops the stamp together with the item.
+    assert queue.get_nowait() is first
+    queue.put_nowait(second)
+    now[0] = 16.0
+    assert await queue.get_waited() == (second, 1.0)
+    assert queue.empty()
+
+
+async def test_relay_queue_never_reports_a_negative_wait():
+    now = [100.0]
+    queue = RelayQueue(maxsize=1, clock=lambda: now[0])
+    item = _message()
+    queue.put_nowait(item)
+    now[0] = 40.0
+    assert await queue.get_waited() == (item, 0.0)
+
+
+async def test_dispatcher_admits_relay_items_into_the_stamped_queue(wire):
+    w = wire()
+    item = _message()
+    await asyncio.wait_for(w.dispatcher.on_inbound(item), BOUND)
+    assert isinstance(w.dispatcher.relay_queue, RelayQueue)
+    queued, waited = await asyncio.wait_for(w.dispatcher.relay_queue.get_waited(), BOUND)
+    assert queued is item
+    assert 0 <= waited < BOUND
