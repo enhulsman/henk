@@ -62,6 +62,8 @@ class MatchedRelayReaction:
 class RelayQueue(asyncio.Queue[RelayMessage | MatchedRelayReaction]):
     """The bounded relay queue, which remembers when each waiting item arrived.
 
+    A taken item still occupies a slot until the worker calls `task_done()`.
+
     The ten-minute hold counts from arrival at Henk. The Signal timestamp cannot
     stand in for it: a message delivered late, or a phone clock that is off,
     would be declared lost with ntfy healthy. The stamp is taken in the queue's
@@ -74,6 +76,13 @@ class RelayQueue(asyncio.Queue[RelayMessage | MatchedRelayReaction]):
         self._clock = clock
         self._arrived: deque[float] = deque()
         self._last_arrived = 0.0
+
+    def full(self) -> bool:
+        return self.maxsize > 0 and self._unfinished_tasks >= self.maxsize
+
+    def task_done(self) -> None:
+        super().task_done()
+        self._wakeup_next(self._putters)
 
     def _put(self, item: RelayMessage | MatchedRelayReaction) -> None:
         super()._put(item)

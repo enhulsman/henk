@@ -1,8 +1,10 @@
 """The inbound worker's wire output, wait bound and fixed Signal notices."""
 
 import asyncio
+import gc
 import json
 import logging
+import weakref
 from contextlib import asynccontextmanager, suppress
 from uuid import UUID
 
@@ -48,12 +50,16 @@ class NtfyStub:
         self.redirect_once = False
         self.hold = False
         self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.on_hold = None
 
     async def __call__(self, request):
         self.requests.append((self.clock.elapsed, request))
         self.started.set()
         if self.hold:
-            await asyncio.Future()
+            if self.on_hold is not None:
+                self.on_hold()
+            await self.release.wait()
         if self.redirect_once:
             self.redirect_once = False
             return httpx.Response(307, headers={"Location": f"{BASE_URL}/pam-outbox"})
@@ -100,7 +106,7 @@ class Rig:
     async def running(self):
         task = asyncio.create_task(self.worker.run(self.queue))
         try:
-            yield
+            yield task
         finally:
             task.cancel()
             with suppress(asyncio.CancelledError):
@@ -172,6 +178,29 @@ async def test_ten_minute_deadline_expires_head_and_messages_queued_behind_it(ri
     assert [(r["line"], r["outcome"]) for r in rig.records("notice")] == [("lost", "sent")]
 
 
+async def test_held_publish_is_lost_at_the_arrival_deadline(rig, monkeypatch):
+    loop = asyncio.get_running_loop()
+    loop_time = loop.time
+    # The POST starts with one second left. Advance both the worker clock and
+    # asyncio's timeout clock while the transport stays blocked.
+    monkeypatch.setattr(loop, "time", lambda: loop_time() + rig.clock.elapsed)
+
+    def reach_deadline():
+        rig.clock.elapsed += 1
+
+    rig.ntfy.hold = True
+    rig.ntfy.on_hold = reach_deadline
+    rig.add(age=599)
+    deadline = rig.clock.time() + 1
+    await rig.drain()
+
+    assert [at for at, _ in rig.ntfy.requests] == [0]
+    assert rig.ntfy.published == []
+    (receipt,) = rig.records("in")
+    assert (receipt["outcome"], receipt["at"]) == ("lost", deadline)
+    assert rig.channel.lines == [LOST]
+
+
 @pytest.mark.parametrize("sent_ago", [7200, -7200], ids=["delivered-late", "phone-clock-ahead"])
 async def test_wait_counts_from_arrival_not_from_the_signal_timestamp(rig, sent_ago):
     item = rig.add(sent_ago=sent_ago)
@@ -223,7 +252,8 @@ async def test_many_losses_give_one_line_per_ten_minutes(rig):
     assert rig.ntfy.requests == []
 
 
-async def test_graceful_stop_marks_active_and_queued_messages_lost(rig):
+async def test_graceful_stop_marks_active_and_queued_messages_lost(rig, caplog):
+    caplog.set_level(logging.DEBUG)
     rig.ntfy.hold = True
     for text in ("a", "bb", "ccc"):
         rig.add(text)
@@ -238,6 +268,54 @@ async def test_graceful_stop_marks_active_and_queued_messages_lost(rig):
         ("lost", 1), ("lost", 2), ("lost", 3),
     ]
     assert rig.channel.lines == [LOST]
+    loss_lines = [r.getMessage() for r in caplog.records if "lost" in r.getMessage().lower()]
+    assert loss_lines == ["inbound Pam relay text lost"] * 3
+
+
+@pytest.mark.parametrize("create_worker", [False, True], ids=["never-started", "cancelled-first"])
+async def test_shutdown_drains_even_if_worker_never_ran(rig, create_worker):
+    dispatcher = Dispatcher(None, None, None, relay=rig.worker)
+    rig.queue = dispatcher.relay_queue
+    item = rig.message("stóp")
+    await dispatcher.on_inbound(item)
+    if create_worker:
+        task = asyncio.create_task(rig.worker.run(rig.queue))
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert rig.queue.qsize() == 1
+    assert rig.records("in") == []
+
+    rig.worker.shutdown(rig.queue)
+    assert rig.channel.lines == []
+    await asyncio.sleep(0)
+    (receipt,) = rig.records("in")
+    assert (receipt["outcome"], receipt["kind"], receipt["byte_length"]) == (
+        "lost", "text", len(item.text.encode("utf-8")),
+    )
+    assert rig.channel.lines == [LOST]
+
+    rig.worker.shutdown(rig.queue)
+    await asyncio.sleep(0)
+    async with asyncio.timeout(2):
+        await rig.queue.join()
+    assert rig.queue.empty()
+    assert rig.records("in") == [receipt]
+    assert [(r["line"], r["outcome"]) for r in rig.records("notice")] == [("lost", "sent")]
+    assert rig.channel.lines == [LOST]
+    assert rig.ntfy.requests == []
+
+
+async def test_idle_worker_releases_the_published_message(rig):
+    item_ref = weakref.ref(rig.add())
+    async with rig.running() as task:
+        async with asyncio.timeout(2):
+            await rig.queue.join()
+        assert not task.done()
+        assert rig.queue.empty()
+        assert len(rig.ntfy.published) == 1
+        gc.collect()
+        assert item_ref() is None
 
 
 async def test_dispatcher_overflow_receipt_schedules_the_lost_line(rig):

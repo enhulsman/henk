@@ -112,8 +112,9 @@ class InboundRelay:
                         await self._publish_text(item, waited)
                 finally:
                     queue.task_done()
+                    del item
         finally:
-            self._discard_waiting(queue)
+            self.shutdown(queue)
             await asyncio.gather(*self._notice_tasks.values())
 
     async def _publish_text(self, item: RelayMessage, waited: float) -> None:
@@ -177,7 +178,11 @@ class InboundRelay:
             backoff = min(2 * backoff, _MAX_BACKOFF)
         return False
 
-    def _discard_waiting(self, queue: RelayQueue) -> None:
+    def shutdown(self, queue: RelayQueue) -> None:
+        """Record waiting items as lost and schedule the notice.
+
+        The wiring calls this after intake has stopped, even if `run()` never started.
+        """
         while True:
             try:
                 item = queue.get_nowait()
