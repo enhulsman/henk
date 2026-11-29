@@ -15,13 +15,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from time import monotonic, time
-from typing import Any, Literal, Protocol, TypedDict
+from typing import Any, Literal, NotRequired, Protocol, TypedDict
 from uuid import UUID
 
 import httpx
 
+from henk.app import AdmitReaction, MatchedRelayReaction, ReactionLookup
 from henk.audit.relay import RelayReceipts
-from henk.channel.base import SendOutcome
+from henk.channel.base import RelayReaction, SendOutcome
 from henk.events.checkpoint import OffsetCheckpoint
 from henk.events.intake import (
     RETENTION_REPLAY_SINCE,
@@ -31,6 +32,7 @@ from henk.events.intake import (
 )
 from henk.relay.envelope import (
     INBOX,
+    MAX_REACTION_BYTES,
     OUTBOX,
     EnvelopeReceiver,
     RelayEnvelope,
@@ -47,6 +49,7 @@ _MAX_SEND_AGE_MS = 240_000
 _MAX_MEMBERSHIP_BACKOFF = 30
 _SEEN_RETENTION_SECONDS = 72 * 3600
 _MAX_WAITING_IDS = 20
+_MAX_HELD_REACTIONS = 20
 _RECEIPT_RETRY_SECONDS = 1.0
 _RECEIPT_TIMEOUT_SECONDS = 60.0
 
@@ -65,6 +68,8 @@ class _SeenEntry(TypedDict):
     closed_at: float
     outcome: _ClosedOutcome
     sent_refs: dict[str, str]
+    # Older entries use closed_at for all their references.
+    sent_at: NotRequired[dict[str, float]]
 
 
 class _ReceiptFields(TypedDict):
@@ -133,6 +138,13 @@ class _Replay:
     outcome: _Outcome | None
 
 
+@dataclass(frozen=True, slots=True)
+class _HeldReaction:
+    item: RelayReaction
+    arrived_at: float
+    admit: AdmitReaction
+
+
 class OutboundRelay:
     """Assemble and send outbox text for one relay group.
 
@@ -180,7 +192,53 @@ class OutboundRelay:
         self._seen = _load_seen(self._seen_path)
         self._seen_dirty = False
         self._seen_write_failures: set[str] = set()
+        self._reaction_refs: dict[str, tuple[str, float]] = {}
+        self._held_reactions: deque[_HeldReaction] = deque(maxlen=_MAX_HELD_REACTIONS)
+        self._send_in_flight = False
         self._prune_seen()
+        for ident, entry in self._seen.items():
+            sent_times = entry.get("sent_at", {})
+            for index, ref in entry["sent_refs"].items():
+                self._reaction_refs[ref] = ident, sent_times.get(index, entry["closed_at"])
+
+    def lookup_reaction(
+        self, item: RelayReaction, *, arrived_at: float, admit: AdmitReaction,
+    ) -> ReactionLookup:
+        """Match a group reaction or hold it until the current Pam part settles."""
+        try:
+            size = len(item.emoji.encode("utf-8"))
+        except UnicodeEncodeError:
+            return "missed"
+        if not 1 <= size <= MAX_REACTION_BYTES:
+            return "missed"
+        match = self._match_reaction(item)
+        if match is not None:
+            return match
+        if not self._send_in_flight:
+            return "missed"
+        if len(self._held_reactions) == _MAX_HELD_REACTIONS:
+            _LOG.info("dropped oldest relay reaction while awaiting a send")
+        self._held_reactions.append(_HeldReaction(item, arrived_at, admit))
+        return "held"
+
+    def _match_reaction(self, item: RelayReaction) -> MatchedRelayReaction | None:
+        entry = self._reaction_refs.get(item.target_ref)
+        if entry is None:
+            return None
+        ident, sent_at = entry
+        if sent_at <= self._wall_clock() - _SEEN_RETENTION_SECONDS:
+            del self._reaction_refs[item.target_ref]
+            return None
+        return MatchedRelayReaction(item, ident)
+
+    def _settle_held_reactions(self) -> None:
+        while self._held_reactions:
+            held = self._held_reactions.popleft()
+            match = self._match_reaction(held.item)
+            if match is None:
+                _LOG.info("dropped relay reaction with no matching outbox message")
+            else:
+                held.admit(match, held.arrived_at)
 
     @property
     def next_deadline(self) -> float | None:
@@ -329,7 +387,7 @@ class OutboundRelay:
 
         freshness_check: Callable[[], None] | None = check_first_send
         parts_sent = 0
-        sent_refs: dict[str, str] = {}
+        sent_parts: dict[str, tuple[str, float]] = {}
         adapter_partial = False
         for index, part in sorted(batch.parts.items()):
             while True:
@@ -339,12 +397,12 @@ class OutboundRelay:
                         started=freshness_check is None,
                     )
                     if withheld is not None:
-                        return await self._close(ident, batch, withheld, parts_sent, sent_refs)
+                        return await self._close(ident, batch, withheld, parts_sent, sent_parts)
                 if not await self._guard.allows_send():
-                    return await self._close(ident, batch, "paused", parts_sent, sent_refs)
+                    return await self._close(ident, batch, "paused", parts_sent, sent_parts)
                 try:
-                    delivery, reference = await self._channel.send_relay(
-                        part.text, check_first_send=freshness_check,
+                    delivery = await self._send_part(
+                        ident, part.text, str(index), sent_parts, freshness_check,
                     )
                 except _StaleBeforeSend:
                     return await self._close(ident, batch, "stale", 0, {})
@@ -355,14 +413,12 @@ class OutboundRelay:
                     # Refresh only after the adapter has released that lock.
                     if membership is not None:
                         continue
-                    delivery, reference = SendOutcome.FAILED, None
+                    delivery = SendOutcome.FAILED
                 except Exception:
                     _LOG.warning("Pam relay send failed")
-                    delivery, reference = SendOutcome.FAILED, None
+                    delivery = SendOutcome.FAILED
                 break
             freshness_check = None
-            if reference is not None:
-                sent_refs[str(index)] = reference
             if delivery is SendOutcome.DELIVERED:
                 self._guard.record_sent()
                 parts_sent += 1
@@ -370,14 +426,32 @@ class OutboundRelay:
                 adapter_partial = True
             if len(batch.parts) > 1 and delivery in (SendOutcome.DELIVERED, SendOutcome.PARTIAL):
                 # Preserve accumulated references before attempting another part.
-                self._record_seen(ident, "partial", sent_refs, retry_on_error=True)
+                self._record_seen(ident, "partial", sent_parts, retry_on_error=True)
         if parts_sent == batch.total:
             outcome: _ClosedOutcome = "sent"
         elif parts_sent or adapter_partial or len(batch.parts) < batch.total:
             outcome = "partial"
         else:
             outcome = "failed"
-        return await self._close(ident, batch, outcome, parts_sent, sent_refs)
+        return await self._close(ident, batch, outcome, parts_sent, sent_parts)
+
+    async def _send_part(
+        self, ident: str, text: str, index: str, sent_parts: dict[str, tuple[str, float]],
+        freshness_check: Callable[[], None] | None,
+    ) -> SendOutcome:
+        self._send_in_flight = True
+        try:
+            delivery, reference = await self._channel.send_relay(
+                text, check_first_send=freshness_check,
+            )
+            if reference is not None:
+                sent_at = self._wall_clock()
+                self._reaction_refs[reference] = ident, sent_at
+                sent_parts[index] = reference, sent_at
+            return delivery
+        finally:
+            self._send_in_flight = False
+            self._settle_held_reactions()
 
     async def _wait_for_membership(
         self, membership: RelayMembership, pause_count: int, oldest_ts: int, *, started: bool,
@@ -415,22 +489,29 @@ class OutboundRelay:
 
     async def _close(
         self, ident: str, batch: _Batch, outcome: _ClosedOutcome, parts_sent: int,
-        sent_refs: dict[str, str],
+        sent_parts: dict[str, tuple[str, float]],
     ) -> OutboundCompletion:
-        self._record_seen(ident, outcome, sent_refs)
+        self._record_seen(ident, outcome, sent_parts)
         return await self._receipt(
             ident, tuple(batch.frames), outcome, tuple(batch.parts.values()),
             parts_total=batch.total, parts_sent=parts_sent,
         )
 
     def _record_seen(
-        self, ident: str, outcome: _ClosedOutcome, sent_refs: dict[str, str],
+        self, ident: str, outcome: _ClosedOutcome, sent_parts: dict[str, tuple[str, float]],
         *, retry_on_error: bool = False,
     ) -> None:
         closed_at = self._wall_clock()
-        self._seen[ident] = {
-            "closed_at": closed_at, "outcome": outcome, "sent_refs": dict(sent_refs),
+        entry: _SeenEntry = {
+            "closed_at": closed_at, "outcome": outcome,
+            "sent_refs": {index: ref for index, (ref, _) in sent_parts.items()},
         }
+        sent_times = {
+            index: sent_at for index, (_, sent_at) in sent_parts.items() if sent_at != closed_at
+        }
+        if sent_times:
+            entry["sent_at"] = sent_times
+        self._seen[ident] = entry
         self._seen_dirty = True
         live = self._live_seen(closed_at)
         try:
@@ -482,12 +563,34 @@ class OutboundRelay:
 
     def _live_seen(self, now: float) -> dict[str, _SeenEntry]:
         cutoff = now - _SEEN_RETENTION_SECONDS
-        return {ident: entry for ident, entry in self._seen.items() if entry["closed_at"] > cutoff}
+        live: dict[str, _SeenEntry] = {}
+        for ident, entry in self._seen.items():
+            if entry["closed_at"] <= cutoff:
+                continue
+            sent_times = entry.get("sent_at", {})
+            expired = {index for index, sent_at in sent_times.items() if sent_at <= cutoff}
+            if expired:
+                entry = {
+                    "closed_at": entry["closed_at"], "outcome": entry["outcome"],
+                    "sent_refs": {
+                        index: ref for index, ref in entry["sent_refs"].items() if index not in expired
+                    },
+                }
+                remaining = {index: sent_at for index, sent_at in sent_times.items() if index not in expired}
+                if remaining:
+                    entry["sent_at"] = remaining
+            live[ident] = entry
+        return live
 
     def _prune_seen(self) -> None:
-        seen = self._live_seen(self._wall_clock())
-        if len(seen) != len(self._seen):
+        now = self._wall_clock()
+        seen = self._live_seen(now)
+        if seen != self._seen:
             self._write_seen(seen)
+        cutoff = now - _SEEN_RETENTION_SECONDS
+        self._reaction_refs = {
+            ref: entry for ref, entry in self._reaction_refs.items() if entry[1] > cutoff
+        }
 
     def _write_seen(self, seen: dict[str, _SeenEntry]) -> None:
         path = self._seen_path
@@ -699,7 +802,7 @@ def _load_seen(path: Path) -> dict[str, _SeenEntry]:
             if (
                 str(UUID(ident, version=4)) != ident
                 or not isinstance(entry, dict)
-                or set(entry) != {"closed_at", "outcome", "sent_refs"}
+                or set(entry) - {"closed_at", "outcome", "sent_refs", "sent_at"}
                 or type(entry["closed_at"]) not in (float, int)
                 or not math.isfinite(entry["closed_at"])
                 or entry["outcome"] not in _CLOSED_OUTCOMES
@@ -710,9 +813,17 @@ def _load_seen(path: Path) -> dict[str, _SeenEntry]:
                 )
             ):
                 raise ValueError
+            sent_times = entry.get("sent_at", {})
+            if not isinstance(sent_times, dict) or any(
+                index not in entry["sent_refs"]
+                or type(sent_at) not in (int, float)
+                or not math.isfinite(sent_at)
+                for index, sent_at in sent_times.items()
+            ):
+                raise ValueError
         return seen
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+    except (OSError, KeyError, ValueError, TypeError, OverflowError, RecursionError):
         pass
     raise SeenStateError("could not load Pam relay seen state")

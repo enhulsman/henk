@@ -29,7 +29,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from time import monotonic
-from typing import Protocol
+from typing import Literal, Protocol
 
 from henk.agent.core import AgentCore
 from henk.audit.relay import RelayReceipts
@@ -59,6 +59,10 @@ class MatchedRelayReaction:
     ref: str
 
 
+ReactionLookup = MatchedRelayReaction | Literal["held", "missed"]
+AdmitReaction = Callable[[MatchedRelayReaction, float], None]
+
+
 class RelayQueue(asyncio.Queue[RelayMessage | MatchedRelayReaction]):
     """The bounded relay queue, which remembers when each waiting item arrived.
 
@@ -66,9 +70,8 @@ class RelayQueue(asyncio.Queue[RelayMessage | MatchedRelayReaction]):
 
     The ten-minute hold counts from arrival at Henk. The Signal timestamp cannot
     stand in for it: a message delivered late, or a phone clock that is off,
-    would be declared lost with ntfy healthy. The stamp is taken in the queue's
-    own put and get hooks, so it follows the item whichever way it is put or
-    taken, and a refused put leaves none behind.
+    would be declared lost with ntfy healthy. A deferred match supplies its
+    original arrival stamp. A refused put leaves no stamp behind.
     """
 
     def __init__(self, maxsize: int, *, clock: Callable[[], float] = monotonic) -> None:
@@ -84,9 +87,11 @@ class RelayQueue(asyncio.Queue[RelayMessage | MatchedRelayReaction]):
         super().task_done()
         self._wakeup_next(self._putters)
 
-    def _put(self, item: RelayMessage | MatchedRelayReaction) -> None:
-        super()._put(item)
-        self._arrived.append(self._clock())
+    def put_nowait(
+        self, item: RelayMessage | MatchedRelayReaction, *, arrived_at: float | None = None,
+    ) -> None:
+        super().put_nowait(item)
+        self._arrived.append(self._clock() if arrived_at is None else arrived_at)
 
     def _get(self) -> RelayMessage | MatchedRelayReaction:
         self._last_arrived = self._arrived.popleft()
@@ -109,8 +114,10 @@ class RelayDispatch(Protocol):
 
     def not_relayable(self, item: NotRelayable) -> None: ...
 
-    def lookup_reaction(self, item: RelayReaction) -> str | None:
-        """Return the matching outbox ID, or None on a miss."""
+    def lookup_reaction(
+        self, item: RelayReaction, *, arrived_at: float, admit: AdmitReaction,
+    ) -> ReactionLookup:
+        """Resolve now, or hold until the current send settles and call admit on a match."""
         ...
 
 
@@ -178,18 +185,28 @@ class Dispatcher:
             relay.not_relayable(item)
             return
 
-        queued: RelayMessage | MatchedRelayReaction
         if isinstance(item, RelayReaction):
-            ref = relay.lookup_reaction(item)
-            if ref is None:
+            arrived_at = self.relay_queue._clock()
+            result = relay.lookup_reaction(item, arrived_at=arrived_at, admit=self.admit_relay)
+            if result == "missed":
                 logger.info("dropped relay reaction with no matching outbox message")
-                return
-            queued = MatchedRelayReaction(item, ref)
-        else:
-            queued = item
+            elif isinstance(result, MatchedRelayReaction):
+                self.admit_relay(result, arrived_at)
+            return
 
+        self.admit_relay(item)
+
+    def admit_relay(
+        self, queued: RelayMessage | MatchedRelayReaction, arrived_at: float | None = None,
+    ) -> None:
+        """Try bounded admission and record any loss synchronously."""
+        relay = self._relay
+        assert relay is not None
         try:
-            self.relay_queue.put_nowait(queued)
+            if arrived_at is None:
+                self.relay_queue.put_nowait(queued)
+            else:
+                self.relay_queue.put_nowait(queued, arrived_at=arrived_at)
         except asyncio.QueueFull:
             logger.warning("relay item lost because the queue is full")
             if isinstance(queued, MatchedRelayReaction):

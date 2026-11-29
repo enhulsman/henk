@@ -4,12 +4,12 @@ import asyncio
 import json
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
 
 from henk.agent.commands import OwnerCommands
-from henk.app import App, Dispatcher, RelayQueue
+from henk.app import App, Dispatcher, MatchedRelayReaction, RelayQueue
 from henk.audit import AuditLog, RelayReceipts, read_audit_records
 from henk.channel.allowlist import AllowlistFilter
 from henk.channel.base import (
@@ -46,9 +46,13 @@ class FakeRelay:
         self.receipts = receipts
         self.membership_changed = Mock()
         self.not_relayable = Mock()
-        self.lookup_reaction = Mock(
-            side_effect=lambda reaction: {SIGNAL_REF: OUTBOX_ID}.get(reaction.target_ref)
-        )
+        self.lookup_reaction = Mock(side_effect=self._lookup)
+
+    @staticmethod
+    def _lookup(reaction, **_lookup_context):
+        if reaction.target_ref == SIGNAL_REF:
+            return MatchedRelayReaction(reaction, OUTBOX_ID)
+        return "missed"
 
 
 @pytest.fixture
@@ -381,9 +385,11 @@ async def test_reaction_lookup_precedes_admission_and_only_matches_can_be_lost(w
     queue = w.dispatcher.relay_queue
     original_put = queue.put_nowait
 
-    def put_after_lookup(item):
-        w.relay.lookup_reaction.assert_called_with(item.reaction)
-        original_put(item)
+    def put_after_lookup(item, *, arrived_at=None):
+        w.relay.lookup_reaction.assert_called_with(
+            item.reaction, arrived_at=ANY, admit=w.dispatcher.admit_relay,
+        )
+        original_put(item, arrived_at=arrived_at)
 
     match = _reaction()
     miss = _reaction("held-by-nobody")
