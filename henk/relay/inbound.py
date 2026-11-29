@@ -125,10 +125,7 @@ class InboundRelay:
             while True:
                 item, waited = await queue.get_waited()
                 try:
-                    if isinstance(item, MatchedRelayReaction):
-                        self._record_unimplemented_reaction(item)
-                    else:
-                        await self._publish_text(item, waited)
+                    await self._publish_item(item, waited)
                 finally:
                     queue.task_done()
                     del item
@@ -139,12 +136,10 @@ class InboundRelay:
             self.shutdown(queue)
             await asyncio.gather(*self._notice_tasks.values())
 
-    async def _publish_text(self, item: RelayMessage, waited: float) -> None:
+    async def _publish_item(self, item: RelayMessage | MatchedRelayReaction, waited: float) -> None:
         arrived_at = self._clock() - waited
         if self._membership is not None and self._membership.was_paused_since(arrived_at):
-            self.receipts.inbound(
-                outcome="paused", kind="text", byte_length=len(item.text.encode("utf-8")),
-            )
+            self._record_item(item, "paused")
             return
 
         # The hold counts from arrival at Henk: `waited` is the time the item
@@ -152,46 +147,52 @@ class InboundRelay:
         # plays no part, so late delivery or a phone clock that is off costs
         # no waiting time.
         if waited >= _MAX_WAIT:
-            self._record_lost_text(item)
+            self._record_item(item, "lost")
             return
         deadline = arrived_at + _MAX_WAIT
 
+        if isinstance(item, MatchedRelayReaction):
+            ts, kind, text, ref = item.reaction.timestamp, "reaction", item.reaction.emoji, item.ref
+            text_presence, channel_ref = None, None
+        else:
+            ts, kind, text, ref = item.timestamp, "text", item.text, ""
+            text_presence, channel_ref = self._presence, item.channel_ref
+
         try:
-            envelope = build_envelope(INBOX, self._key, ts=item.timestamp, kind="text", text=item.text)
+            envelope = build_envelope(INBOX, self._key, ts=ts, kind=kind, text=text, ref=ref)
             body = serialize_envelope(envelope).encode("utf-8")
         except EnvelopeError:
-            self.not_relayable(NotRelayable())
+            if kind == "text":
+                self.not_relayable(NotRelayable())
+            else:
+                logger.info("dropped invalid Pam relay reaction")
             return
 
         outcome: _PublishOutcome = "lost"
         try:
             outcome = await self._publish_until(
-                body, arrived_at, deadline, envelope.id, item.channel_ref,
+                body, arrived_at, deadline, envelope.id, channel_ref, text_presence=text_presence,
             )
         finally:
-            if self._presence is not None:
-                if self._presence.publishing_text_acknowledged:
+            if text_presence is not None:
+                if text_presence.publishing_text_acknowledged:
                     outcome = "published"
-                self._presence.finish_text(published=outcome == "published")
-            if outcome == "lost":
-                self._record_lost_text(item, envelope.id)
-            else:
-                self.receipts.inbound(
-                    outcome=outcome, envelope_id=envelope.id, kind="text",
-                    byte_length=len(item.text.encode("utf-8")),
-                )
+                text_presence.finish_text(published=outcome == "published")
+            elif kind == "reaction" and outcome == "published" and self._presence is not None:
+                self._presence.published(envelope.id, kind="reaction")
+            self._record_item(item, outcome, envelope.id)
 
     async def _publish_until(
         self, body: bytes, arrived_at: float, deadline: float,
         ident: str, channel_ref: str | None,
+        *, text_presence: RelayPresence | None,
     ) -> _PublishOutcome:
         backoff = 1.0
         said = False
         membership = self._membership
-        presence = self._presence
         started = False
         while (remaining := deadline - self._clock()) > 0:
-            if presence is not None and presence.publishing_text_acknowledged:
+            if text_presence is not None and text_presence.publishing_text_acknowledged:
                 return "published"
             try:
                 async with asyncio.timeout(remaining):
@@ -200,8 +201,8 @@ class InboundRelay:
                         if status == "paused" or membership.was_paused_since(arrived_at):
                             return "paused"
                     if (membership is None or membership.startup_passed) and self._clock() < deadline:
-                        if presence is not None and not started:
-                            presence.begin_text(ident, channel_ref)
+                        if text_presence is not None and not started:
+                            text_presence.begin_text(ident, channel_ref)
                             started = True
                         response = await self._client.post(
                             self._url, content=body, headers=self._headers,
@@ -210,7 +211,7 @@ class InboundRelay:
                         response.raise_for_status()
                         return "published"
             except Exception as exc:  # noqa: BLE001
-                if presence is not None and presence.publishing_text_acknowledged:
+                if text_presence is not None and text_presence.publishing_text_acknowledged:
                     return "published"
                 # Transport exceptions may include the request or response body:
                 # say why once per message, by status or class alone.
@@ -240,24 +241,23 @@ class InboundRelay:
             except asyncio.QueueEmpty:
                 return
             try:
-                if isinstance(item, MatchedRelayReaction):
-                    self._record_unimplemented_reaction(item)
-                else:
-                    self._record_lost_text(item)
+                self._record_item(item, "lost")
             finally:
                 queue.task_done()
 
-    def _record_lost_text(self, item: RelayMessage, envelope_id: str | None = None) -> None:
-        logger.warning("inbound Pam relay text lost")
+    def _record_item(
+        self, item: RelayMessage | MatchedRelayReaction, outcome: _PublishOutcome,
+        envelope_id: str | None = None,
+    ) -> None:
+        if isinstance(item, MatchedRelayReaction):
+            kind, ref, byte_length = "reaction", item.ref, None
+        else:
+            kind, ref, byte_length = "text", None, len(item.text.encode("utf-8"))
+        if outcome == "lost":
+            logger.warning("inbound Pam relay %s lost", kind)
         self.receipts.inbound(
-            outcome="lost", envelope_id=envelope_id, kind="text",
-            byte_length=len(item.text.encode("utf-8")),
+            outcome=outcome, envelope_id=envelope_id, kind=kind, ref=ref, byte_length=byte_length,
         )
-
-    def _record_unimplemented_reaction(self, item: MatchedRelayReaction) -> None:
-        """Record matched reactions as lost until the reaction publisher lands."""
-        logger.warning("inbound Pam relay reaction lost")
-        self.receipts.inbound(outcome="lost", kind="reaction", ref=item.ref)
 
     def _schedule_notice(self, line: _Notice) -> None:
         if line == "lost" and self._lost_pending.is_set():

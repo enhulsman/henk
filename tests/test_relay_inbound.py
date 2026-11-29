@@ -467,13 +467,14 @@ async def test_failed_fixed_line_records_failed_and_still_observes_cooldown(rig)
 
 
 async def test_matched_reaction_is_recorded_lost_without_reaction_content(rig, caplog):
+    rig.ntfy.available_at = float("inf")
     emoji = "🐑"
     ref = "00000000-0000-4000-8000-000000000000"
     reaction = RelayReaction(emoji, rig.message().timestamp, "opaque-target")
     rig.queue.put_nowait(MatchedRelayReaction(reaction, ref))
     await rig.drain()
 
-    assert rig.ntfy.requests == []
+    assert rig.ntfy.requests
     (receipt,) = rig.records("in")
     assert (receipt["outcome"], receipt["kind"], receipt["ref"]) == ("lost", "reaction", ref)
     assert "byte_length" not in receipt
