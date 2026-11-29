@@ -796,7 +796,166 @@ async def test_unwritten_receipt_is_retried_before_another_id_sends(outbox, monk
             await wait_for(lambda: outbox.checkpoint.read() == "first")
         assert replay.calls == ["previous"]
         assert outbox.sends() == [first.text]
-        assert outbox.audit()[0]["outcome"] in {"duplicate", "late"}
+        assert outbox.audit()[0]["outcome"] == "duplicate"
+        assert [ack.ref for ack in outbox.acks] == [first.id, first.id]
+
+
+@pytest.mark.parametrize("suspended_in", ["latched-on-text", "crosses-on-text", "crosses-envelope"])
+async def test_subscriber_keeps_pause_state_from_frame_arrival(outbox, monkeypatch, suspended_in):
+    from henk.relay.membership import RelayMembership
+    from tests.test_relay_outbound import ACCOUNT, GROUP, OWNER
+    from tests.conftest import FakeBridge
+
+    bridge = FakeBridge()
+    adapter = outbox.adapter(bridge)
+    matching = frozenset({OWNER, ACCOUNT})
+    mismatch = matching | {"unconfigured-member"}
+    roster = matching
+
+    async def read_members():
+        return roster
+
+    membership = RelayMembership(
+        (OWNER,), account=ACCOUNT, read=read_members, alert=outbox.notify,
+        clock=outbox.clock.monotonic,
+    )
+    adapter.attach_relay_membership(membership)
+    assert await membership.startup()
+    if suspended_in == "latched-on-text":
+        roster = mismatch
+        membership.invalidate()
+        assert await membership.check() == "paused"
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    first = outbox.envelope("arrived before recovery", part=(1, 2))
+    sibling = outbox.envelope("late sibling", part=(2, 2), earlier=first)
+    fresh = outbox.envelope("arrived after recovery")
+    stream = ScriptedStream([frame("first", first), frame("sibling", sibling), frame("fresh", fresh)])
+    worker = outbox.worker(stream)
+    monkeypatch.setattr(outbox.sender, "_channel", adapter)
+    monkeypatch.setattr(outbox.sender, "_membership", membership)
+
+    async def suspend_once():
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+
+    if suspended_in == "crosses-envelope":
+        receive = worker._receiver.receive
+
+        async def receive_held(*args, **kwargs):
+            await suspend_once()
+            return await receive(*args, **kwargs)
+
+        monkeypatch.setattr(worker._receiver, "receive", receive_held)
+    else:
+        async def on_text_held(_ident, _ts):
+            await suspend_once()
+
+        monkeypatch.setattr(worker, "_on_text", on_text_held)
+
+    async with running(worker):
+        await entered.wait()
+        if suspended_in != "latched-on-text":
+            roster = mismatch
+            membership.invalidate()
+            assert await membership.check() == "paused"
+        roster = matching
+        membership.invalidate()
+        assert await membership.check() == "allowed"
+        release.set()
+        await wait_for(lambda: outbox.checkpoint.read() == "fresh")
+
+    assert [record["outcome"] for record in outbox.audit()] == ["paused", "late", "sent"]
+    assert bridge.sends == [(GROUP, fresh.text)]
+    assert [ack.ref for ack in outbox.acks] == [fresh.id]
+
+
+@pytest.mark.parametrize("receipt_writes", [False, True], ids=["fails-for-60s", "writes"])
+async def test_old_subscription_completion_cannot_checkpoint_replayed_frame(outbox, monkeypatch, receipt_writes):
+    from henk.relay.outbound import OutboundReceiptError
+    from tests.conftest import FakeBridge
+    from tests.test_relay_adapter import verify_relay
+    from tests.test_relay_outbound import GROUP
+
+    OffsetCheckpoint(outbox.checkpoint_path).write("previous")
+    reply = outbox.envelope("held at the Signal bridge")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class HeldBridge(FakeBridge):
+        async def send(self, recipient, text, **kwargs):
+            entered.set()
+            await release.wait()
+            return await super().send(recipient, text, **kwargs)
+
+    bridge = HeldBridge()
+    adapter = outbox.adapter(bridge)
+    membership = await verify_relay(adapter, clock=outbox.clock.monotonic)
+    raw = frame("same-frame", reply)
+    stream = ScriptedStream([raw, entered, EventStreamError("connection dropped")], [raw])
+    worker = outbox.worker(stream)
+    monkeypatch.setattr(outbox.sender, "_channel", adapter)
+    monkeypatch.setattr(outbox.sender, "_membership", membership)
+    receipt = outbox.receipts.outbound
+    write = outbox.checkpoint.write
+    attempts, writes = [], []
+
+    def write_receipt(**fields):
+        if fields["outcome"] == "duplicate":
+            attempts.append(outbox.checkpoint.read())
+            if not receipt_writes:
+                return False
+        return receipt(**fields)
+
+    def write_checkpoint(offset):
+        writes.append((offset, [record["outcome"] for record in outbox.audit()]))
+        return write(offset)
+
+    monkeypatch.setattr(outbox.receipts, "outbound", write_receipt)
+    monkeypatch.setattr(outbox.checkpoint, "write", write_checkpoint)
+    task = asyncio.create_task(worker.run())
+    try:
+        async with asyncio.timeout(3):
+            await stream.idle(1)
+            assert stream.calls == ["previous", "previous"]
+            assert bridge.sends == [] and outbox.audit() == []
+            assert outbox.checkpoint.read() == "previous"
+            release.set()
+            await wait_for(lambda: bool(attempts))
+            if receipt_writes:
+                await wait_for(lambda: outbox.checkpoint.read() == "same-frame")
+            else:
+                outbox.clock.advance(59)
+                await wait_for(lambda: len(attempts) == 2)
+                assert not task.done()
+                outbox.clock.advance(1)
+                with pytest.raises(OutboundReceiptError):
+                    await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert bridge.sends == [(GROUP, reply.text)]
+    assert [ack.ref for ack in outbox.acks] == [reply.id, reply.id]
+    if receipt_writes:
+        assert attempts == ["previous"]
+        assert writes == [("same-frame", ["sent", "duplicate"])]
+    else:
+        assert attempts == ["previous"] * 3
+        assert writes == [] and stream.closed == [0, 1]
+        assert outbox.checkpoint.read() == "previous"
+        assert [record["outcome"] for record in outbox.audit()] == ["sent"]
+        monkeypatch.setattr(outbox.receipts, "outbound", receipt)
+        restarted = ScriptedStream([raw])
+        restart_worker = outbox.worker(restarted)
+        monkeypatch.setattr(outbox.sender, "_channel", adapter)
+        monkeypatch.setattr(outbox.sender, "_membership", membership)
+        async with running(restart_worker):
+            await wait_for(lambda: outbox.checkpoint.read() == "same-frame")
+        assert restarted.calls == ["previous"]
+        assert bridge.sends == [(GROUP, reply.text)]
+        assert [record["outcome"] for record in outbox.audit()] == ["sent", "duplicate"]
+        assert [ack.ref for ack in outbox.acks] == [reply.id] * 3
 
 
 async def test_production_logging_hides_rejected_subscribe_cursor(outbox, monkeypatch, caplog):

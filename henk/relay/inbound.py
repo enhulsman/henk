@@ -252,10 +252,6 @@ class InboundRelay:
         last = self._last_notice.get(line)
         if last is None or self._clock() - last >= interval:
             self._notice_tasks[line] = asyncio.create_task(self._attempt_notice(line))
-        elif line == "lost" and self._membership is not None and (
-            self._membership.startup_passed and not self._membership.can_send()
-        ):
-            self._lost_pending.set()
 
     async def _retry_pending_loss(self, membership: RelayMembership) -> None:
         backoff = 1.0
@@ -276,13 +272,13 @@ class InboundRelay:
                 backoff = min(2 * backoff, _MAX_BACKOFF)
 
     async def _attempt_notice(self, line: _Notice) -> bool:
-        attempted = await self._send_notice(line)
+        delivered = await self._send_notice(line)
         if line == "lost" and self._membership is not None and self._membership.startup_passed:
-            if attempted:
+            if delivered:
                 self._lost_pending.clear()
             else:
                 self._lost_pending.set()
-        return attempted
+        return delivered
 
     async def _send_notice(self, line: _Notice) -> bool:
         text, _ = _NOTICES[line]
@@ -307,4 +303,4 @@ class InboundRelay:
         self.receipts.notice(
             line=line, outcome="sent" if outcome is SendOutcome.DELIVERED else "failed",
         )
-        return True
+        return outcome is SendOutcome.DELIVERED

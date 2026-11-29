@@ -413,6 +413,79 @@ async def test_next_multipart_send_checks_again_after_a_group_update(rig, monkey
         assert rig.requests == []
 
 
+async def test_first_send_check_must_precede_fresh_permission_under_signal_lock(rig, monkeypatch):
+    async with rig.configured():
+        assert await rig.membership.startup()
+        rig.clock.now = 299
+        lock = rig.adapter._send_lock
+        send_relay = rig.adapter.send_relay
+        can_send = rig.membership.can_send
+        last_check = None
+        reached_bridge = []
+
+        def check_permission():
+            nonlocal last_check
+            allowed = can_send()
+            if lock.locked() and allowed:
+                last_check = object()
+                token = last_check
+
+                def yielded_after_check():
+                    nonlocal last_check
+                    if last_check is token:
+                        last_check = None
+
+                asyncio.get_running_loop().call_soon(yielded_after_check)
+            return allowed
+
+        async def expire_during_first_check(text, *, check_first_send=None):
+            def check():
+                nonlocal last_check
+                last_check = None
+                rig.clock.now = 300
+                check_first_send()
+
+            return await send_relay(text, check_first_send=check if check_first_send else None)
+
+        bridge_send = rig.bridge.send
+
+        async def checked_bridge_send(recipient, text, **kwargs):
+            nonlocal last_check
+            reached_bridge.append(text)
+            if not (lock.locked() and last_check is not None and can_send()):
+                pytest.fail("group bridge called without an immediately preceding fresh permission check")
+            last_check = None
+            return await bridge_send(recipient, text, **kwargs)
+
+        write_seen = rig.outbound._write_seen
+
+        def checked_write_seen(state):
+            if lock.locked():
+                pytest.fail("seen state written with the Signal send lock held")
+            write_seen(state)
+
+        monkeypatch.setattr(rig.membership, "can_send", check_permission)
+        monkeypatch.setattr(rig.adapter, "send_relay", expire_during_first_check)
+        monkeypatch.setattr(rig.bridge, "send", checked_bridge_send)
+        monkeypatch.setattr(rig.outbound, "_write_seen", checked_write_seen)
+        fresh_read = asyncio.get_running_loop().create_future()
+        rig.reader.script.append(fresh_read)
+        pending, ident = await rig.reply(part=(1, 2))
+        assert pending == ()
+
+        async with running(rig.reply(part=(2, 2), ident=ident)) as sending:
+            await until(lambda: len(rig.reader.calls) == 2 or sending.done())
+            assert rig.reader.calls == [0, 300]
+            assert not sending.done() and not lock.locked()
+            assert reached_bridge == []
+            assert not (rig.tmp_path / "seen.json").exists()
+            fresh_read.set_result(ROSTER)
+            await until(sending.done)
+            ((result,), _) = sending.result()
+        assert reached_bridge == ["reply 1", "reply 2"]
+        assert (result.outcome, result.ack_published) == ("sent", True)
+
+
 @pytest.mark.parametrize(
     ("production_reader", "read_result"),
     [
@@ -528,6 +601,84 @@ async def test_blocked_losses_flush_once_on_verification_and_share_the_cooldown(
             assert rig.group_attempts() == [LOST, LOST]
 
 
+@pytest.mark.parametrize("blocked_at_minute_one", [False, True], ids=["allowed", "blocked"])
+async def test_loss_inside_cooldown_is_dropped_even_if_blocked(rig, blocked_at_minute_one):
+    async with rig.configured(), running(rig.inbound.run(rig.queue)):
+        assert await rig.membership.startup()
+
+        def lose_text():
+            rig.inbound.receipts.inbound(outcome="lost", kind="text", byte_length=1)
+
+        lose_text()
+        await until(lambda: rig.outcomes("notice") == ["sent"])
+        rig.clock.now = 60
+        if blocked_at_minute_one:
+            rig.reader.roster = SHARED_ROSTER
+            await rig.update()
+            assert await rig.membership.check() == "paused"
+        lose_text()
+
+        rig.clock.now = 599
+        rig.reader.roster = ROSTER
+        await rig.update()
+        assert await rig.membership.check() == "allowed"
+        for _ in range(10):
+            await asyncio.sleep(0)
+        rig.clock.now = 600
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert rig.bridge.sends == [(GROUP_ID, LOST)]
+        assert rig.outcomes("notice") == ["sent"]
+        assert not rig.inbound._lost_pending.is_set()
+
+        rig.reader.roster = SHARED_ROSTER
+        await rig.update()
+        assert await rig.membership.check() == "paused"
+        lose_text()
+        await until(rig.inbound._lost_pending.is_set)
+        assert rig.bridge.sends == [(GROUP_ID, LOST)]
+        rig.reader.roster = ROSTER
+        await rig.update()
+        assert await rig.membership.check() == "allowed"
+        await until(lambda: rig.outcomes("notice") == ["sent", "sent"])
+        assert rig.bridge.sends == [(GROUP_ID, LOST)] * 2
+        assert not rig.inbound._lost_pending.is_set()
+
+
+async def test_failed_waiting_loss_retries_after_ten_minutes(rig, monkeypatch):
+    async with rig.configured(), running(rig.inbound.run(rig.queue)):
+        assert await rig.membership.startup()
+        rig.reader.roster = SHARED_ROSTER
+        await rig.update()
+        assert await rig.membership.check() == "paused"
+        rig.inbound.receipts.inbound(outcome="lost", kind="text", byte_length=1)
+        await until(rig.inbound._lost_pending.is_set)
+        assert rig.group_attempts() == []
+
+        monkeypatch.setattr(rig.adapter, "_sleep", AsyncMock())
+        rig.bridge.send_faults.extend(SignalBridgeError("local stub failure") for _ in range(3))
+        rig.reader.roster = ROSTER
+        await rig.update()
+        assert await rig.membership.check() == "allowed"
+        await until(lambda: rig.outcomes("notice") == ["failed"])
+        assert rig.group_attempts() == [LOST] * 3
+        assert rig.bridge.sends == []
+        assert rig.inbound._lost_pending.is_set()
+
+        rig.clock.now = 599
+        assert await rig.membership.check() == "allowed"
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert rig.group_attempts() == [LOST] * 3
+        assert rig.outcomes("notice") == ["failed"]
+
+        rig.clock.now = 600
+        await until(lambda: rig.outcomes("notice") == ["failed", "sent"])
+        assert rig.group_attempts() == [LOST] * 4
+        assert rig.bridge.sends == [(GROUP_ID, LOST)]
+        assert not rig.inbound._lost_pending.is_set()
+
+
 async def test_inbox_retry_and_queued_text_remember_a_pause_that_ended(rig):
     async with rig.configured():
         assert await rig.membership.startup() is True
@@ -576,6 +727,49 @@ async def test_first_outbox_part_during_pause_closes_immediately_and_sibling_is_
         assert rig.outcomes("out") == ["paused", "late"]
         assert rig.group_attempts() == []
         assert rig.requests == []
+        await rig.assert_reply("sent")
+
+
+async def test_direct_accept_samples_pause_before_waiting_for_sender_lock(rig, monkeypatch):
+    async with rig.configured():
+        assert await rig.membership.startup()
+        bridge_send = rig.bridge.send
+        entered, release, arriving = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def hold_first_response(recipient, text, **kwargs):
+            result = await bridge_send(recipient, text, **kwargs)
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+            return result
+
+        async def arrive_during_pause():
+            arriving.set()
+            return await rig.reply(part=(1, 2))
+
+        monkeypatch.setattr(rig.bridge, "send", hold_first_response)
+        async with running(rig.reply()) as first:
+            await until(entered.is_set)
+            rig.reader.roster = SHARED_ROSTER
+            await rig.update()
+            assert await rig.membership.check() == "paused"
+            async with running(arrive_during_pause()) as paused:
+                await until(arriving.is_set)
+                assert rig.outbound._lock.locked() and not paused.done()
+                rig.reader.roster = ROSTER
+                await rig.update()
+                assert await rig.membership.check() == "allowed"
+                release.set()
+                await until(paused.done)
+                results, ident = paused.result()
+            ((initial,), initial_id) = first.result()
+
+        assert (initial.outcome, initial.ack_published) == ("sent", True)
+        assert [(result.outcome, result.ack_published) for result in results] == [("paused", False)]
+        (late,), _ = await rig.reply(part=(2, 2), ident=ident)
+        assert (late.outcome, late.ack_published) == ("late", False)
+        assert rig.group_attempts() == ["reply 1"]
+        assert [body["ref"] for body in rig.published] == [initial_id]
         await rig.assert_reply("sent")
 
 

@@ -616,38 +616,87 @@ async def test_restart_after_two_delivered_parts_closes_the_reply_as_partial(
     assert all(part.text not in rig.seen_path.read_text() for part in parts)
 
 
-async def test_stop_during_first_part_closes_the_rest_of_the_reply_on_replay(rig, monkeypatch):
-    first = rig.envelope("first delivered before stop", part=(1, 4))
-    parts = [first, *(rig.envelope(f"held part {i}", part=(i, 4), earlier=first)
-                      for i in range(2, 5))]
-    sending = rig.channel.send_relay
-    signal_accepted = asyncio.Event()
+@pytest.mark.parametrize("stop_at", ["before-acceptance", "before-record", "after-record"])
+async def test_stop_during_first_part_closes_the_rest_of_the_reply_on_replay(rig, monkeypatch, stop_at):
+    first = rig.envelope("first part", part=(1, 4))
+    parts = [first, *(rig.envelope(f"part {i}", part=(i, 4), earlier=first) for i in range(2, 5))]
+    stopped_at = asyncio.Event()
+    reached_bridge = []
 
-    async def hold_before_returning(text, **kwargs):
-        result = await sending(text, **kwargs)
-        if not signal_accepted.is_set():
-            signal_accepted.set()
-            await asyncio.Future()
-        return result
+    async def hold():
+        stopped_at.set()
+        await asyncio.Future()
 
-    monkeypatch.setattr(rig.channel, "send_relay", hold_before_returning)
+    class StoppedBridge(FakeBridge):
+        async def send(self, recipient, text, **kwargs):
+            reached_bridge.append((recipient, text))
+            if not stopped_at.is_set() and stop_at == "before-acceptance":
+                await hold()
+            result = await super().send(recipient, text, **kwargs)
+            if not stopped_at.is_set() and stop_at == "before-record":
+                await hold()
+            return result
+
+    bridge = StoppedBridge()
+    adapter = rig.adapter(bridge)
+    await verify_relay(adapter, clock=rig.clock.monotonic)
+    rig.restart(adapter)
+    first_ref = str(bridge.next_timestamp)
+    allows_send = rig.guard.allows_send
+
+    async def hold_before_part_two():
+        if stop_at == "after-record" and bridge.sends:
+            await hold()
+        return await allows_send()
+
+    monkeypatch.setattr(rig.guard, "allows_send", hold_before_part_two)
     for i, part in enumerate(parts[:3], 1):
         assert await rig.sender.accept(f"frame-{i}", part) == ()
     task = asyncio.create_task(rig.sender.accept("frame-4", parts[3]))
     try:
         async with asyncio.timeout(2):
-            await signal_accepted.wait()
-            assert rig.seen_path.exists()
-            assert rig.seen()[first.id]["outcome"] == "partial"
+            await stopped_at.wait()
+            assert reached_bridge == [(GROUP, first.text)]
+            assert bridge.sends == ([] if stop_at == "before-acceptance" else [(GROUP, first.text)])
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    rig.restart()
+    accepted_before_stop = bridge.sends.copy()
+    rig.restart(adapter)
+    completed = []
     for i, part in enumerate(parts, 1):
-        await rig.sender.accept(f"frame-{i}", part)
+        completed.extend(await rig.sender.accept(f"frame-{i}", part))
 
-    assert rig.events in ([("group", first.text)], [("group", first.text)] * 2)
-    assert rig.requests == []
-    assert rig.seen()[first.id]["outcome"] == "partial"
+    if stop_at == "after-record":
+        assert bridge.sends == accepted_before_stop
+        assert [item.outcome for item in completed] == ["late"] * 4
+        assert not any(item.ack_published for item in completed)
+        assert rig.requests == []
+        assert rig.seen()[first.id]["outcome"] == "partial"
+        assert rig.seen()[first.id]["sent_refs"] == {"1": first_ref}
+    else:
+        assert bridge.sends == accepted_before_stop + [(GROUP, part.text) for part in parts]
+        assert_completion(tuple(completed), tuple(f"frame-{i}" for i in range(1, 5)), "sent", ack=True)
+        assert [ack.ref for ack in rig.acks] == [first.id]
+        assert rig.seen()[first.id]["outcome"] == "sent"
+
+
+@pytest.mark.parametrize("represented", ["replay", "completion"])
+async def test_outbound_replay_diagnostics_hide_frame_id_and_text(rig, monkeypatch, represented):
+    reply = rig.envelope("private-text-canary")
+    await rig.sender.accept("original", reply)
+    enqueued = []
+    enqueue = rig.sender._enqueue
+
+    def record(ident, work):
+        enqueued.append(work)
+        enqueue(ident, work)
+
+    monkeypatch.setattr(rig.sender, "_enqueue", record)
+    completion, = await rig.sender.accept("private-frame-id-canary", reply)
+    replay, = enqueued
+    diagnostic = repr(replay if represented == "replay" else completion)
+    assert "private-frame-id-canary" not in diagnostic
+    assert reply.text not in diagnostic

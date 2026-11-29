@@ -101,12 +101,19 @@ class OutboundCompletion:
     and all earlier frames are also complete. An ack failure is itself recorded.
     """
 
-    frames: tuple[str, ...]
+    frames: tuple[str, ...] = field(repr=False)
     envelope_id: str
     outcome: _Outcome
     ack_published: bool
     receipt_written: bool
     unwritten_receipt: _ReceiptFields | None = field(default=None, repr=False)
+    _frame_generations: tuple[int, ...] = field(default=(), repr=False, compare=False, kw_only=True)
+
+
+@dataclass(frozen=True, slots=True)
+class _Frame:
+    id: str = field(repr=False)
+    generation: int
 
 
 @dataclass(slots=True)
@@ -115,13 +122,13 @@ class _Batch:
     deadline: float
     pause_count: int
     parts: dict[int, RelayEnvelope] = field(default_factory=dict)
-    frames: list[str] = field(default_factory=list)
+    frames: list[_Frame] = field(default_factory=list, repr=False)
     outcome: _ClosedOutcome | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class _Replay:
-    frame_id: str
+    frame: _Frame = field(repr=False)
     envelope: RelayEnvelope
     outcome: _Outcome | None
 
@@ -184,9 +191,10 @@ class OutboundRelay:
         self, frame_id: str, envelope: RelayEnvelope,
     ) -> tuple[OutboundCompletion, ...]:
         """Collect and settle a text when driving the sender without a subscriber."""
+        pause_state = self._pause_state()
         arrived_at = self._clock()
         async with self._lock:
-            self._collect(frame_id, envelope, arrived_at)
+            self._collect(_Frame(frame_id, 0), envelope, arrived_at, pause_state)
             return await self._drain_ready()
 
     async def expire(self) -> tuple[OutboundCompletion, ...]:
@@ -196,29 +204,35 @@ class OutboundRelay:
             self._prune_seen()
             return await self._drain_ready()
 
-    def _collect(self, frame_id: str, envelope: RelayEnvelope, arrived_at: float) -> None:
+    def _pause_state(self) -> tuple[bool, int]:
+        membership = self._membership
+        return (membership.paused, membership.pause_count) if membership is not None else (False, 0)
+
+    def _collect(
+        self, frame: _Frame, envelope: RelayEnvelope, arrived_at: float,
+        pause_state: tuple[bool, int],
+    ) -> None:
         if envelope.kind != "text":
             raise ValueError("outbound sender requires a verified text envelope")
         self._expire_due(arrived_at)
         ident = envelope.id
         seen = self._seen.get(ident)
         if ident in self._scheduled:
-            self._enqueue(ident, _Replay(frame_id, envelope, None))
+            self._enqueue(ident, _Replay(frame, envelope, None))
             return
         cutoff = self._wall_clock() - _SEEN_RETENTION_SECONDS
         if (seen is not None and seen["closed_at"] > cutoff) or ident in self._seen_write_failures:
-            self._enqueue(ident, _Replay(frame_id, envelope, self._replay_outcome(seen)))
+            self._enqueue(ident, _Replay(frame, envelope, self._replay_outcome(seen)))
             return
 
         index, total = envelope.part
-        membership = self._membership
-        pause_count = membership.pause_count if membership is not None else 0
+        paused_at_arrival, pause_count = pause_state
         batch = self._pending.get(ident)
         if batch is None:
             batch = _Batch(total, arrived_at + _PART_WAIT_SECONDS, pause_count)
             self._pending[ident] = batch
-        batch.frames.append(frame_id)
-        if self._paused_since(batch.pause_count):
+        batch.frames.append(frame)
+        if paused_at_arrival or self._paused_since(batch.pause_count):
             batch.parts.setdefault(index, envelope)
             self._schedule(ident, "paused")
         elif index not in batch.parts:
@@ -282,7 +296,7 @@ class OutboundRelay:
                 self._write_seen(self._seen)
             outcome = work.outcome or self._replay_outcome(self._seen.get(ident))
             return await self._receipt(
-                ident, (work.frame_id,), outcome, (work.envelope,),
+                ident, (work.frame,), outcome, (work.envelope,),
                 parts_total=work.envelope.part[1], parts_sent=0,
             )
         try:
@@ -309,18 +323,9 @@ class OutboundRelay:
         if self._wall_clock() * 1000 - oldest_ts > _MAX_SEND_AGE_MS:
             return await self._close(ident, batch, "stale", 0, {})
 
-        first_attempt_started = False
-
         def check_first_send() -> None:
-            nonlocal first_attempt_started
-            if not first_attempt_started:
-                if len(batch.parts) > 1:
-                    # There may be no response to record if the process stops
-                    # during this bridge call. Close the reply on replay.
-                    self._record_seen(ident, "partial", {})
-                if self._wall_clock() * 1000 - oldest_ts > _MAX_SEND_AGE_MS:
-                    raise _StaleBeforeSend
-                first_attempt_started = True
+            if self._wall_clock() * 1000 - oldest_ts > _MAX_SEND_AGE_MS:
+                raise _StaleBeforeSend
 
         freshness_check: Callable[[], None] | None = check_first_send
         parts_sent = 0
@@ -331,7 +336,7 @@ class OutboundRelay:
                 if membership is not None:
                     withheld = await self._wait_for_membership(
                         membership, batch.pause_count, oldest_ts,
-                        started=first_attempt_started or freshness_check is None,
+                        started=freshness_check is None,
                     )
                     if withheld is not None:
                         return await self._close(ident, batch, withheld, parts_sent, sent_refs)
@@ -440,7 +445,7 @@ class OutboundRelay:
             raise
 
     async def _receipt(
-        self, ident: str, frames: tuple[str, ...], outcome: _Outcome,
+        self, ident: str, frames: tuple[_Frame, ...], outcome: _Outcome,
         parts: tuple[RelayEnvelope, ...], *, parts_total: int, parts_sent: int,
     ) -> OutboundCompletion:
         ack = outcome in ("sent", "duplicate") and await self._publish_ack(ident)
@@ -451,7 +456,11 @@ class OutboundRelay:
             ack_published=ack,
         )
         written = self._write_receipt(fields)
-        return OutboundCompletion(frames, ident, outcome, ack, written, None if written else fields)
+        return OutboundCompletion(
+            tuple(frame.id for frame in frames), ident, outcome, ack, written,
+            None if written else fields,
+            _frame_generations=tuple(frame.generation for frame in frames),
+        )
 
     def _write_receipt(self, fields: _ReceiptFields) -> bool:
         return self._receipts.outbound(**fields)
@@ -551,6 +560,7 @@ class OutboxSubscriber:
             timeout_ctx=timeout_ctx, sleep=sleep, liveness_deadline=liveness_deadline,
         )
         self._frames: OrderedDict[str, bool] = OrderedDict()
+        self._generation = 0
         self._ready_offset: str | None = None
 
     async def run(self) -> None:
@@ -575,7 +585,7 @@ class OutboxSubscriber:
             completion = await self._sender._settle_next()
             if completion.unwritten_receipt is not None:
                 await self._retry_receipt(completion.unwritten_receipt)
-            self._finish(completion.frames)
+            self._finish(completion)
 
     async def _retry_receipt(self, fields: _ReceiptFields) -> None:
         deadline = self._mono_clock() + _RECEIPT_TIMEOUT_SECONDS
@@ -630,13 +640,16 @@ class OutboxSubscriber:
         # Rebuild cursor order from the new connection, including when the
         # server falls back to retention replay. Pending parts remain in the
         # sender, whose completions may also refer to the old connection.
+        self._generation += 1
         self._frames.clear()
         self._ready_offset = None
 
     async def _receive(self, raw: dict) -> None:
+        pause_state = self._sender._pause_state()
         frame_id = raw.get("id")
         if not isinstance(frame_id, str) or not frame_id:
             return
+        frame = _Frame(frame_id, self._generation)
         if not self._has_resume_point:
             # A disconnect or process stop before the first completed frame
             # needs retention replay to recover the observed backlog.
@@ -654,7 +667,7 @@ class OutboxSubscriber:
         if envelope is not None and envelope.kind == "text":
             if self._on_text is not None:
                 await self._on_text(envelope.id, envelope.ts)
-            self._sender._collect(frame_id, envelope, arrived_at)
+            self._sender._collect(frame, envelope, arrived_at, pause_state)
             return
         if envelope is not None and self._on_ack is not None:
             await self._on_ack(envelope.ref, envelope.ts)
@@ -662,9 +675,9 @@ class OutboxSubscriber:
         self._frames[frame_id] = True
         self._checkpoint_prefix()
 
-    def _finish(self, frames: tuple[str, ...]) -> None:
-        for frame_id in frames:
-            if frame_id in self._frames:
+    def _finish(self, completion: OutboundCompletion) -> None:
+        for frame_id, generation in zip(completion.frames, completion._frame_generations, strict=True):
+            if generation == self._generation and frame_id in self._frames:
                 self._frames[frame_id] = True
         self._checkpoint_prefix()
 

@@ -374,14 +374,14 @@ class SignalAdapter:
         extra = {"styled": True} if styled else {}
         attempt = 0
         while True:
+            if attempt == 0 and check_first_send is not None:
+                check_first_send()
             if to_relay:
                 membership = self._relay_membership
                 if membership is None or not membership.startup_passed:
                     return False, None
-                if not membership.can_send() or membership.pause_count != relay_pause_count:
+                if membership.pause_count != relay_pause_count or not membership.can_send():
                     raise RelaySendBlocked
-            if attempt == 0 and check_first_send is not None:
-                check_first_send()
             try:
                 returned = await self._bridge.send(recipient, text, **extra)
                 return True, returned
