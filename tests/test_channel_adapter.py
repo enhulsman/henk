@@ -228,7 +228,7 @@ SEND_OPERATIONS = {
     "send_proactive": ["text", "failure_notice"],
     "send_prompt": ["prompt"],
     "edit_prompt": ["ref", "outcome"],
-    "send_relay": ["text"],
+    "send_relay": ["text", "check_first_send"],
 }
 
 

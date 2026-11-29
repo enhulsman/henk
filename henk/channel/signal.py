@@ -250,7 +250,9 @@ class SignalAdapter:
         """Bind the membership shared by the relay workers before starting them."""
         self._relay_membership = membership
 
-    async def send_relay(self, text: str) -> tuple[SendOutcome, str | None]:
+    async def send_relay(
+        self, text: str, *, check_first_send: Callable[[], None] | None = None,
+    ) -> tuple[SendOutcome, str | None]:
         """Send to the configured relay group without a failure notice.
 
         If split, the reference names the last successfully sent chunk, when
@@ -260,9 +262,14 @@ class SignalAdapter:
         relay = self._relay
         if relay is None or not isinstance(relay.group_id, str) or not relay.group_id.strip():
             return SendOutcome.FAILED, None
+        membership = self._relay_membership
+        pause_count = membership.pause_count if membership is not None else None
         try:
             outcome, timestamp = await self._send_serialized(
-                lambda: self._send_message(text, failure_notice=None, to_relay=True)
+                lambda: self._send_message(
+                    text, failure_notice=None, to_relay=True,
+                    check_first_send=check_first_send, relay_pause_count=pause_count,
+                )
             )
         except UnicodeEncodeError:
             logger.warning("relay send rejected invalid UTF-8")
@@ -286,7 +293,9 @@ class SignalAdapter:
             return await sequence()
 
     async def _send_message(
-        self, text: str, *, failure_notice: str | None, to_relay: bool = False
+        self, text: str, *, failure_notice: str | None, to_relay: bool = False,
+        check_first_send: Callable[[], None] | None = None,
+        relay_pause_count: int | None = None,
     ) -> tuple[SendOutcome, int | None]:
         """The shared message sequence returns the outcome and last sent timestamp.
 
@@ -303,7 +312,10 @@ class SignalAdapter:
         last_timestamp = None
         for index, chunk in enumerate(chunks):
             try:
-                delivered, timestamp = await self._send_with_retry(chunk, to_relay=to_relay)
+                delivered, timestamp = await self._send_with_retry(
+                    chunk, to_relay=to_relay, relay_pause_count=relay_pause_count,
+                    check_first_send=check_first_send if index == 0 else None,
+                )
             except RelaySendBlocked:
                 if not index:
                     raise
@@ -345,6 +357,8 @@ class SignalAdapter:
         attempts: int | None = None,
         styled: bool = False,
         to_relay: bool = False,
+        check_first_send: Callable[[], None] | None = None,
+        relay_pause_count: int | None = None,
     ) -> tuple[bool, int | None]:
         """Send one message with backoff: ``(delivered, the bridge's timestamp)``.
 
@@ -359,10 +373,15 @@ class SignalAdapter:
         recipient = self._relay.group_id if to_relay else self._owner
         extra = {"styled": True} if styled else {}
         attempt = 0
-        membership = self._relay_membership if to_relay else None
         while True:
-            if membership is not None and not membership.can_send():
-                raise RelaySendBlocked
+            if to_relay:
+                membership = self._relay_membership
+                if membership is None or not membership.startup_passed:
+                    return False, None
+                if not membership.can_send() or membership.pause_count != relay_pause_count:
+                    raise RelaySendBlocked
+            if attempt == 0 and check_first_send is not None:
+                check_first_send()
             try:
                 returned = await self._bridge.send(recipient, text, **extra)
                 return True, returned

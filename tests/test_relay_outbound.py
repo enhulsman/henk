@@ -16,6 +16,7 @@ from henk.config import RelayConfig
 from henk.relay.envelope import INBOX, OUTBOX, build_envelope, parse_envelope, serialize_envelope
 from henk.relay.guard import RunawayGuard
 from tests.conftest import FakeBridge
+from tests.test_relay_adapter import verify_relay
 
 
 KEY = bytes(32)
@@ -48,7 +49,9 @@ class Channel:
         self.events = events
         self.results = {}
 
-    async def send_relay(self, text):
+    async def send_relay(self, text, *, check_first_send=None):
+        if check_first_send is not None:
+            check_first_send()
         self.events.append(("group", text))
         result = self.results.get(text, (SendOutcome.DELIVERED, None))
         if isinstance(result, Exception):
@@ -142,7 +145,9 @@ def assert_completion(results, frames, outcome, *, ack=False, written=True):
 async def test_pams_reply_reaches_the_group_and_is_acked(rig):
     bridge = FakeBridge()
     bridge.send_results = [123456789]
-    rig.restart(rig.adapter(bridge))
+    adapter = rig.adapter(bridge)
+    await verify_relay(adapter, clock=rig.clock.monotonic)
+    rig.restart(adapter)
     reply = rig.envelope()
 
     result = await rig.sender.accept("frame-1", reply)
@@ -379,6 +384,7 @@ async def test_adapter_serializes_sender_chunks_and_a_concurrent_dm_reply(rig):
 
     bridge = HoldingBridge()
     adapter = rig.adapter(bridge, safe_length=4)
+    await verify_relay(adapter, clock=rig.clock.monotonic)
     rig.restart(adapter)
 
     async def reply():
@@ -481,3 +487,64 @@ async def test_seen_write_failure_does_not_resend_in_the_same_sender(rig, monkey
     assert result.outcome == ("duplicate" if close_with == "accept" else "late")
     assert result.ack_published is (close_with == "accept")
     assert [text for kind, text in rig.events if kind == "group"] == [TEXT]
+
+
+@pytest.mark.parametrize(
+    ("age_ms", "lock_wait", "parts", "outcome"),
+    [
+        pytest.param(239_000, 2, 1, "stale", id="aged-out-behind-dm"),
+        pytest.param(240_000, 0, 1, "sent", id="exactly-240"),
+        pytest.param(239_000, 0, 2, "sent", id="later-part-aged-out"),
+    ],
+)
+async def test_first_bridge_attempt_applies_send_deadline(rig, age_ms, lock_wait, parts, outcome):
+    dm_started = asyncio.Event()
+    release_dm = asyncio.Event()
+    group_ages = []
+
+    class HoldingBridge(FakeBridge):
+        async def send(self, recipient, text, **kwargs):
+            if recipient == OWNER:
+                dm_started.set()
+                await release_dm.wait()
+            else:
+                group_ages.append(rig.clock.now_ms() - first.ts)
+                rig.clock.elapsed += 2
+            return await super().send(recipient, text, **kwargs)
+
+    bridge = HoldingBridge()
+    adapter = rig.adapter(bridge)
+    await verify_relay(adapter, clock=rig.clock.monotonic)
+    rig.restart(adapter)
+    first = rig.envelope("part 1", part=(1, parts), age_ms=age_ms)
+    if parts == 2:
+        assert await rig.sender.accept("part-1", first) == ()
+        final = rig.envelope("part 2", part=(2, parts), earlier=first, age_ms=age_ms)
+    else:
+        final = first
+
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        dm = tasks.create_task(adapter.send("owner reply"))
+        await dm_started.wait()
+        relay = tasks.create_task(rig.sender.accept(f"part-{parts}", final))
+        while not adapter._send_lock._waiters:
+            assert not relay.done()
+            await asyncio.sleep(0)
+        assert bridge.send_attempts == []
+        rig.clock.elapsed += lock_wait
+        release_dm.set()
+
+    frames = tuple(f"part-{index}" for index in range(1, parts + 1))
+    assert_completion(relay.result(), frames, outcome, ack=outcome == "sent")
+    assert dm.result() is SendOutcome.DELIVERED
+    assert rig.audit()[0]["outcome"] == outcome
+    if outcome == "stale":
+        assert group_ages == []
+        assert bridge.sends == [(OWNER, "owner reply")]
+        assert rig.acks == []
+    else:
+        assert group_ages == [age_ms + 2000 * index for index in range(parts)]
+        assert bridge.sends == [(OWNER, "owner reply")] + [
+            (GROUP, f"part {index}") for index in range(1, parts + 1)
+        ]
+        assert [ack.ref for ack in rig.acks] == [first.id]

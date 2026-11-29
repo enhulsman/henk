@@ -9,10 +9,10 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 
-from henk.app import Dispatcher
+from henk.app import Dispatcher, RelayQueue
 from henk.audit.logger import AuditLog
 from henk.channel.allowlist import AllowlistFilter
-from henk.channel.base import RelayMembershipChanged
+from henk.channel.base import RelayMembershipChanged, SendOutcome
 from henk.channel.signal import SignalBridgeError
 from henk.relay.envelope import OUTBOX, build_envelope
 from henk.relay.guard import RunawayGuard
@@ -22,6 +22,7 @@ from tests.conftest import FakeBridge
 from tests.test_relay_adapter import ACCOUNT, EXTRA_MEMBER, GROUP_ID, OWNER, group_text, relay_adapter
 
 KEY = bytes(32)
+LOST = "One message could not be passed to Pam and is lost. Send it again later."
 ROSTER = frozenset({OWNER, ACCOUNT})
 SHARED_ROSTER = ROSTER | {EXTRA_MEMBER}
 PAUSE_ALERT = (
@@ -94,9 +95,10 @@ class Rig:
         self.requests = []
         self.published = []
         self.reject_text = False
+        self.on_reject = None
 
     @asynccontextmanager
-    async def configured(self, members=(OWNER,), *, production_reader=False):
+    async def configured(self, members=(OWNER,), *, production_reader=False, attach=True):
         from henk.relay.membership import RelayMembership
 
         self.adapter = relay_adapter(self.bridge, members=members)
@@ -105,19 +107,21 @@ class Rig:
             read=self.adapter.read_relay_members if production_reader else self.reader,
             alert=self.alert, clock=self.clock.monotonic,
         )
-        self.adapter.attach_relay_membership(self.membership)
+        if attach:
+            self.adapter.attach_relay_membership(self.membership)
         self.audit_path = self.tmp_path / "audit.jsonl"
         async with httpx.AsyncClient(transport=httpx.MockTransport(self.ntfy)) as client:
             self.inbound = InboundRelay(
                 client, self.adapter, base_url="https://relay.example.invalid", token="", key=KEY,
                 audit=AuditLog(self.audit_path, clock=self.clock.time),
-                clock=self.clock.monotonic, membership=self.membership,
+                clock=self.clock.monotonic, membership=self.membership if attach else None,
             )
             self.outbound = OutboundRelay(
                 client, self.adapter, RunawayGuard(30, 10, alert=self.alert),
                 seen_path=self.tmp_path / "seen.json", receipts=self.inbound.receipts,
                 base_url="https://relay.example.invalid", token="", key=KEY,
-                clock=self.clock.monotonic, wall_clock=self.clock.time, membership=self.membership,
+                clock=self.clock.monotonic, wall_clock=self.clock.time,
+                membership=self.membership if attach else None,
             )
             self.dispatcher = Dispatcher(
                 AllowlistFilter(OWNER), Mock(has_pending=lambda: False),
@@ -130,6 +134,8 @@ class Rig:
         body = json.loads(request.content)
         self.requests.append(body)
         if self.reject_text and body["kind"] == "text":
+            if self.on_reject is not None:
+                await self.on_reject()
             return httpx.Response(503)
         self.published.append(body)
         return httpx.Response(200)
@@ -424,3 +430,172 @@ async def test_unknown_startup_keeps_relay_off_and_alerts_once(rig, production_r
         rig.alert.assert_awaited_once_with(STARTUP_ALERT)
         assert rig.group_attempts() == []
         assert rig.requests == []
+
+
+@pytest.mark.parametrize("startup", ["missing", "not-started", "failed"])
+async def test_unverified_startup_blocks_every_group_send_but_allows_dm(rig, startup):
+    async with rig.configured(attach=startup != "missing"):
+        if startup == "failed":
+            rig.reader.roster = None
+            assert await rig.membership.startup() is False
+
+        assert await rig.adapter.send_relay("group text") == (SendOutcome.FAILED, None)
+        await rig.assert_reply("failed")
+        await rig.submit_notice()
+        async with running(rig.inbound.run(rig.queue)):
+            await until(lambda: rig.inbound._notice_tasks["not_passed"].done())
+        await rig.dm("direct reply")
+
+        assert rig.outcomes("in") == ["not_relayed"]
+        assert rig.requests == []
+        assert rig.group_attempts() == []
+        assert rig.bridge.sends == [(OWNER, "direct reply")]
+
+
+async def test_unreadable_roster_allows_inbox_text_after_startup(rig):
+    async with rig.configured():
+        assert await rig.membership.startup() is True
+        rig.reader.roster = OSError("roster unavailable")
+        await rig.update()
+        async with running(rig.inbound.run(rig.queue)):
+            await rig.submit_text()
+            await until(lambda: bool(rig.outcomes("in")))
+            assert rig.outcomes("in") == ["published"]
+            assert [body["kind"] for body in rig.published] == ["text"]
+            assert not rig.membership.can_send()
+
+            rig.reader.roster = SHARED_ROSTER
+            await rig.update()
+            assert await rig.membership.check() == "paused"
+            await rig.submit_text()
+            await rig.queue.join()
+        assert rig.outcomes("in") == ["published", "paused"]
+        assert len(rig.requests) == 1
+
+
+@pytest.mark.parametrize("blocked", ["unknown", "paused"])
+async def test_blocked_losses_flush_once_on_verification_and_share_the_cooldown(rig, blocked):
+    async with rig.configured():
+        assert await rig.membership.startup() is True
+        rig.queue = rig.dispatcher.relay_queue = RelayQueue(20, clock=rig.clock.monotonic)
+        rig.reject_text = True
+        rig.reader.roster = None
+        await rig.update()
+        async with running(rig.inbound.run(rig.queue)):
+            await rig.submit_notice()
+            await until(lambda: rig.inbound._notice_tasks["not_passed"].done())
+            assert rig.group_attempts() == []
+
+            async def end_outage_attempt():
+                # The POST fails after its arrival deadline, with no group
+                # permission at the moment the worker records the loss.
+                rig.clock.now = 600
+                if blocked == "paused":
+                    rig.reader.roster = SHARED_ROSTER
+                    await rig.update()
+                    assert await rig.membership.check() == "paused"
+
+            rig.on_reject = end_outage_attempt
+            if blocked == "paused":
+                # Let this POST start on a verified roster before the mismatch.
+                rig.reader.roster = ROSTER
+                await rig.update()
+                assert await rig.membership.check() == "allowed"
+            await rig.submit_text()
+            await until(lambda: "lost" in rig.outcomes("in"))
+            # The dispatcher uses this same receipt when an arrival overflows.
+            rig.inbound.receipts.inbound(outcome="lost", kind="text", byte_length=1)
+            rig.inbound.receipts.inbound(outcome="lost", kind="text", byte_length=1)
+            for _ in range(8):
+                await asyncio.sleep(0)
+            assert rig.outcomes("in").count("lost") == 3
+            assert rig.group_attempts() == []
+            assert rig.published == []
+
+            rig.reader.roster = ROSTER
+            await rig.update()
+            assert await rig.membership.check() == "allowed"
+            await until(lambda: rig.group_attempts() == [LOST])
+            rig.inbound.receipts.inbound(outcome="lost", kind="text", byte_length=1)
+            for _ in range(8):
+                await asyncio.sleep(0)
+            assert rig.group_attempts() == [LOST]
+
+            rig.clock.now += 600
+            assert await rig.membership.check() == "allowed"
+            rig.inbound.receipts.inbound(outcome="lost", kind="text", byte_length=1)
+            await until(lambda: len(rig.group_attempts()) == 2)
+            assert rig.group_attempts() == [LOST, LOST]
+
+
+async def test_inbox_retry_and_queued_text_remember_a_pause_that_ended(rig):
+    async with rig.configured():
+        assert await rig.membership.startup() is True
+        rig.queue = rig.dispatcher.relay_queue = RelayQueue(20, clock=rig.clock.monotonic)
+        rig.reject_text = True
+        await rig.submit_text()
+        await rig.submit_text()
+        async with running(rig.inbound.run(rig.queue)):
+            await until(lambda: len(rig.requests) == 1)
+            rig.clock.now = 0.25
+            rig.reader.roster = SHARED_ROSTER
+            await rig.update()
+            assert await rig.membership.check() == "paused"
+            rig.clock.now = 0.5
+            rig.reader.roster = ROSTER
+            await rig.update()
+            assert await rig.membership.check() == "allowed"
+            assert len(rig.requests) == 1
+
+            rig.reject_text = False
+            rig.clock.now = 1.1
+            await rig.submit_text()
+            await rig.queue.join()
+        assert rig.outcomes("in") == ["paused", "paused", "published"]
+        assert len(rig.requests) == 2
+        assert len(rig.published) == 1
+
+
+async def test_first_outbox_part_during_pause_closes_immediately_and_sibling_is_late(rig):
+    async with rig.configured():
+        assert await rig.membership.startup() is True
+        rig.reader.roster = SHARED_ROSTER
+        await rig.update()
+        assert await rig.membership.check() == "paused"
+        results, ident = await rig.reply(part=(1, 2))
+        assert [result.outcome for result in results] == ["paused"]
+        assert results[0].ack_published is False
+        assert rig.outbound.next_deadline is None
+
+        rig.clock.now = 1
+        rig.reader.roster = ROSTER
+        await rig.update()
+        assert await rig.membership.check() == "allowed"
+        (late,), _ = await rig.reply(part=(2, 2), ident=ident)
+        assert (late.outcome, late.ack_published) == ("late", False)
+        assert rig.outcomes("out") == ["paused", "late"]
+        assert rig.group_attempts() == []
+        assert rig.requests == []
+        await rig.assert_reply("sent")
+
+
+async def test_outbox_part_wait_remembers_a_pause_that_ended(rig):
+    async with rig.configured():
+        assert await rig.membership.startup() is True
+        results, ident = await rig.reply(part=(1, 2))
+        assert results == ()
+        rig.clock.now = 1
+        rig.reader.roster = SHARED_ROSTER
+        await rig.update()
+        assert await rig.membership.check() == "paused"
+        rig.clock.now = 2
+        rig.reader.roster = ROSTER
+        await rig.update()
+        assert await rig.membership.check() == "allowed"
+        rig.clock.now = 5
+        (result,) = await rig.outbound.expire()
+        assert (result.envelope_id, result.outcome, result.ack_published) == (ident, "paused", False)
+        assert rig.outcomes("out") == ["paused"]
+        assert rig.group_attempts() == []
+        assert rig.requests == []
+        await rig.assert_reply("sent")

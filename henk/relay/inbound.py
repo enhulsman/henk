@@ -37,7 +37,9 @@ _NOTICES: dict[_Notice, tuple[str, int]] = {
 
 
 class _RelayChannel(Protocol):
-    async def send_relay(self, text: str) -> tuple[SendOutcome, str | None]: ...
+    async def send_relay(
+        self, text: str, *, check_first_send: Callable[[], None] | None = None,
+    ) -> tuple[SendOutcome, str | None]: ...
 
 
 class _InboundReceipts(RelayReceipts):
@@ -93,8 +95,9 @@ class InboundRelay:
         self._clock = clock
         self._sleep = sleep
         self._membership = membership
-        self._notice_tasks: dict[_Notice, asyncio.Task[None]] = {}
+        self._notice_tasks: dict[_Notice, asyncio.Task[bool]] = {}
         self._last_notice: dict[_Notice, float] = {}
+        self._lost_pending = asyncio.Event()
         self.receipts: RelayReceipts = _InboundReceipts(
             audit, lambda: self._schedule_notice("lost")
         )
@@ -111,6 +114,10 @@ class InboundRelay:
 
     async def run(self, queue: RelayQueue) -> None:
         """Drain in order until cancelled. Stop intake before cancelling this worker."""
+        pending_loss_worker = (
+            asyncio.create_task(self._retry_pending_loss(self._membership))
+            if self._membership is not None else None
+        )
         try:
             while True:
                 item, waited = await queue.get_waited()
@@ -123,11 +130,15 @@ class InboundRelay:
                     queue.task_done()
                     del item
         finally:
+            if pending_loss_worker is not None:
+                pending_loss_worker.cancel()
+                await asyncio.gather(pending_loss_worker, return_exceptions=True)
             self.shutdown(queue)
             await asyncio.gather(*self._notice_tasks.values())
 
     async def _publish_text(self, item: RelayMessage, waited: float) -> None:
-        if self._membership is not None and self._membership.paused:
+        arrived_at = self._clock() - waited
+        if self._membership is not None and self._membership.was_paused_since(arrived_at):
             self.receipts.inbound(
                 outcome="paused", kind="text", byte_length=len(item.text.encode("utf-8")),
             )
@@ -140,7 +151,7 @@ class InboundRelay:
         if waited >= _MAX_WAIT:
             self._record_lost_text(item)
             return
-        deadline = self._clock() + _MAX_WAIT - waited
+        deadline = arrived_at + _MAX_WAIT
 
         try:
             envelope = build_envelope(INBOX, self._key, ts=item.timestamp, kind="text", text=item.text)
@@ -150,7 +161,7 @@ class InboundRelay:
             return
 
         try:
-            outcome = await self._publish_until(body, deadline)
+            outcome = await self._publish_until(body, arrived_at, deadline)
         except asyncio.CancelledError:
             self._record_lost_text(item, envelope.id)
             raise
@@ -163,16 +174,20 @@ class InboundRelay:
                 byte_length=len(item.text.encode("utf-8")),
             )
 
-    async def _publish_until(self, body: bytes, deadline: float) -> _PublishOutcome:
+    async def _publish_until(
+        self, body: bytes, arrived_at: float, deadline: float,
+    ) -> _PublishOutcome:
         backoff = 1.0
         said = False
+        membership = self._membership
         while (remaining := deadline - self._clock()) > 0:
             try:
                 async with asyncio.timeout(remaining):
-                    status = "allowed" if self._membership is None else await self._membership.check()
-                    if status == "paused":
-                        return "paused"
-                    if status == "allowed" and self._clock() < deadline:
+                    if membership is not None:
+                        status = await membership.check()
+                        if status == "paused" or membership.was_paused_since(arrived_at):
+                            return "paused"
+                    if (membership is None or membership.startup_passed) and self._clock() < deadline:
                         response = await self._client.post(
                             self._url, content=body, headers=self._headers,
                             timeout=self._timeout, follow_redirects=False,
@@ -192,6 +207,8 @@ class InboundRelay:
             remaining = deadline - self._clock()
             if remaining > 0:
                 await self._sleep(min(backoff, remaining))
+                if membership is not None and membership.was_paused_since(arrived_at):
+                    return "paused"
             backoff = min(2 * backoff, _MAX_BACKOFF)
         return "lost"
 
@@ -226,30 +243,68 @@ class InboundRelay:
         self.receipts.inbound(outcome="lost", kind="reaction", ref=item.ref)
 
     def _schedule_notice(self, line: _Notice) -> None:
+        if line == "lost" and self._lost_pending.is_set():
+            return
         pending = self._notice_tasks.get(line)
         if pending is not None and not pending.done():
             return
         _, interval = _NOTICES[line]
         last = self._last_notice.get(line)
         if last is None or self._clock() - last >= interval:
-            self._notice_tasks[line] = asyncio.create_task(self._send_notice(line))
-
-    async def _send_notice(self, line: _Notice) -> None:
-        text, _ = _NOTICES[line]
-        if self._membership is not None and (
-            self._membership.paused or await self._membership.check() != "allowed"
+            self._notice_tasks[line] = asyncio.create_task(self._attempt_notice(line))
+        elif line == "lost" and self._membership is not None and (
+            self._membership.startup_passed and not self._membership.can_send()
         ):
-            return
+            self._lost_pending.set()
+
+    async def _retry_pending_loss(self, membership: RelayMembership) -> None:
+        backoff = 1.0
+        while True:
+            await self._lost_pending.wait()
+            last = self._last_notice.get("lost")
+            if last is not None:
+                delay = last + _NOTICES["lost"][1] - self._clock()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                    continue
+            await membership.wait_for_send_permission(backoff)
+            task = asyncio.create_task(self._attempt_notice("lost"))
+            self._notice_tasks["lost"] = task
+            if await asyncio.shield(task):
+                backoff = 1.0
+            else:
+                backoff = min(2 * backoff, _MAX_BACKOFF)
+
+    async def _attempt_notice(self, line: _Notice) -> bool:
+        attempted = await self._send_notice(line)
+        if line == "lost" and self._membership is not None and self._membership.startup_passed:
+            if attempted:
+                self._lost_pending.clear()
+            else:
+                self._lost_pending.set()
+        return attempted
+
+    async def _send_notice(self, line: _Notice) -> bool:
+        text, _ = _NOTICES[line]
+        membership = self._membership
+        if membership is not None:
+            if not membership.startup_passed or membership.paused:
+                return False
+            if await membership.check() != "allowed" or not membership.can_send():
+                return False
         started = self._clock()
         try:
             outcome, _ = await self._channel.send_relay(text)
         except RelaySendBlocked:
-            return
+            return False
         except Exception:
             outcome = SendOutcome.FAILED
-        self._last_notice[line] = started
+        # A send can wait behind other work on the adapter. Count a loss
+        # notice's cooldown from its result so that wait cannot shorten it.
+        self._last_notice[line] = self._clock() if line == "lost" else started
         if outcome is not SendOutcome.DELIVERED:
             logger.warning("inbound Pam relay notice failed (%s)", line)
         self.receipts.notice(
             line=line, outcome="sent" if outcome is SendOutcome.DELIVERED else "failed",
         )
+        return True

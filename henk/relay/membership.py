@@ -53,10 +53,13 @@ class RelayMembership:
         self._read_timeout = read_timeout
         self._read_lock = asyncio.Lock()
         self._wake = asyncio.Event()
+        self._send_allowed = asyncio.Event()
         self._generation = 0
         self._verified_at: float | None = None
         self._last_attempt = 0.0
         self._paused = False
+        self._pause_count = 0
+        self._last_resumed_at: float | None = None
         self._startup_ok: bool | None = None
         self._alert_tasks: set[asyncio.Task[None]] = set()
 
@@ -64,7 +67,9 @@ class RelayMembership:
         """Refuse an unknown group. A known mismatch can run in a paused state."""
         if self._startup_ok is None:
             self._startup_ok = await self.check() != "unknown"
-            if not self._startup_ok:
+            if self.can_send():
+                self._send_allowed.set()
+            elif not self._startup_ok:
                 await self._publish_alert(_STARTUP_ALERT)
         return self._startup_ok
 
@@ -72,16 +77,43 @@ class RelayMembership:
         """Revoke cached permission synchronously, including an in-flight read."""
         self._generation += 1
         self._verified_at = None
+        self._send_allowed.clear()
         self._wake.set()
+
+    @property
+    def startup_passed(self) -> bool:
+        """Whether the startup check found the configured group."""
+        return self._startup_ok is True
 
     @property
     def paused(self) -> bool:
         """A mismatch remains paused until a verified matching roster arrives."""
         return self._paused
 
+    @property
+    def pause_count(self) -> int:
+        """The number of confirmed pauses, including the current one."""
+        return self._pause_count
+
+    def was_paused_since(self, arrived_at: float) -> bool:
+        """Whether work admitted at this monotonic time has crossed a pause."""
+        return self._paused or (
+            self._last_resumed_at is not None and arrived_at < self._last_resumed_at
+        )
+
     def can_send(self) -> bool:
         """Local permission only, safe to check under the Signal send lock."""
-        return self._startup_ok is True and not self._paused and self._is_fresh()
+        return self.startup_passed and not self._paused and self._is_fresh()
+
+    async def wait_for_send_permission(self, timeout: float) -> None:
+        """Wake on verification or when the caller should retry its check."""
+        if not self.can_send():
+            self._send_allowed.clear()
+            try:
+                async with asyncio.timeout(timeout):
+                    await self._send_allowed.wait()
+            except TimeoutError:
+                pass
 
     def _is_fresh(self) -> bool:
         return (
@@ -106,9 +138,16 @@ class RelayMembership:
                     self._verified_at = self._last_attempt
                     mismatch = roster != self._expected
                     if mismatch and not self._paused:
+                        self._pause_count += 1
                         self._schedule_pause_alert()
                         self._wake.set()
+                    elif self._paused and not mismatch:
+                        self._last_resumed_at = self._last_attempt
                     self._paused = mismatch
+                if self.can_send():
+                    self._send_allowed.set()
+                else:
+                    self._send_allowed.clear()
                 break
 
         if self._paused:

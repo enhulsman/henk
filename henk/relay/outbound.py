@@ -53,7 +53,9 @@ _CLOSED_OUTCOMES = {"sent", "partial", "stale", "paused", "failed"}
 
 
 class _RelayChannel(Protocol):
-    async def send_relay(self, text: str) -> tuple[SendOutcome, str | None]: ...
+    async def send_relay(
+        self, text: str, *, check_first_send: Callable[[], None] | None = None,
+    ) -> tuple[SendOutcome, str | None]: ...
 
 
 class _SeenEntry(TypedDict):
@@ -64,6 +66,10 @@ class _SeenEntry(TypedDict):
 
 class SeenStateError(RuntimeError):
     """The sender could not load or commit the state needed for replay safety."""
+
+
+class _StaleBeforeSend(Exception):
+    """The first bridge attempt would start after the envelope's deadline."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +91,7 @@ class OutboundCompletion:
 class _Batch:
     total: int
     deadline: float
+    pause_count: int
     parts: dict[int, RelayEnvelope] = field(default_factory=dict)
     frames: list[str] = field(default_factory=list)
 
@@ -147,6 +154,9 @@ class OutboundRelay:
         if envelope.kind != "text":
             raise ValueError("outbound sender requires a verified text envelope")
         arrived_at = self._clock()
+        membership = self._membership
+        pause_count = membership.pause_count if membership is not None else 0
+        arrived_paused = membership is not None and membership.paused
         async with self._lock:
             self._prune_seen()
             completed = await self._expire_due(arrived_at)
@@ -166,9 +176,13 @@ class OutboundRelay:
             index, total = envelope.part
             batch = self._pending.get(envelope.id)
             if batch is None:
-                batch = _Batch(total, arrived_at + _PART_WAIT_SECONDS)
+                batch = _Batch(total, arrived_at + _PART_WAIT_SECONDS, pause_count)
                 self._pending[envelope.id] = batch
             batch.frames.append(frame_id)
+            if arrived_paused or self._paused_since(batch.pause_count):
+                batch.parts.setdefault(index, envelope)
+                completed.append(await self._close(envelope.id, batch, "paused", 0, {}))
+                return tuple(completed)
             if index in batch.parts:
                 return tuple(completed)
 
@@ -192,14 +206,28 @@ class OutboundRelay:
         due = [ident for ident, batch in self._pending.items() if batch.deadline <= cutoff]
         return [await self._send(ident, self._pending[ident]) for ident in due]
 
+    def _paused_since(self, pause_count: int) -> bool:
+        membership = self._membership
+        return membership is not None and (membership.paused or membership.pause_count != pause_count)
+
     async def _send(self, ident: str, batch: _Batch) -> OutboundCompletion:
         oldest_ts = min(part.ts for part in batch.parts.values())
         membership = self._membership
-        if self._guard.tripped or (membership is not None and membership.paused):
+        if self._guard.tripped or self._paused_since(batch.pause_count):
             return await self._close(ident, batch, "paused", 0, {})
         if self._wall_clock() * 1000 - oldest_ts > _MAX_SEND_AGE_MS:
             return await self._close(ident, batch, "stale", 0, {})
 
+        first_attempt_started = False
+
+        def check_first_send() -> None:
+            nonlocal first_attempt_started
+            if not first_attempt_started:
+                if self._wall_clock() * 1000 - oldest_ts > _MAX_SEND_AGE_MS:
+                    raise _StaleBeforeSend
+                first_attempt_started = True
+
+        freshness_check: Callable[[], None] | None = check_first_send
         parts_sent = 0
         sent_refs: dict[str, str] = {}
         adapter_partial = False
@@ -207,14 +235,19 @@ class OutboundRelay:
             while True:
                 if membership is not None:
                     withheld = await self._wait_for_membership(
-                        membership, oldest_ts, bool(parts_sent or adapter_partial),
+                        membership, batch.pause_count, oldest_ts,
+                        started=first_attempt_started or freshness_check is None,
                     )
                     if withheld is not None:
                         return await self._close(ident, batch, withheld, parts_sent, sent_refs)
                 if not await self._guard.allows_send():
                     return await self._close(ident, batch, "paused", parts_sent, sent_refs)
                 try:
-                    delivery, reference = await self._channel.send_relay(part.text)
+                    delivery, reference = await self._channel.send_relay(
+                        part.text, check_first_send=freshness_check,
+                    )
+                except _StaleBeforeSend:
+                    return await self._close(ident, batch, "stale", 0, {})
                 except RelaySendBlocked:
                     # A group update or expiry won the race for the adapter lock.
                     # Refresh only after the adapter has released that lock.
@@ -225,6 +258,7 @@ class OutboundRelay:
                     _LOG.warning("Pam relay send failed")
                     delivery, reference = SendOutcome.FAILED, None
                 break
+            freshness_check = None
             if reference is not None:
                 sent_refs[str(index)] = reference
             if delivery is SendOutcome.DELIVERED:
@@ -241,7 +275,7 @@ class OutboundRelay:
         return await self._close(ident, batch, outcome, parts_sent, sent_refs)
 
     async def _wait_for_membership(
-        self, membership: RelayMembership, oldest_ts: int, started: bool,
+        self, membership: RelayMembership, pause_count: int, oldest_ts: int, *, started: bool,
     ) -> _ClosedOutcome | None:
         # An envelope is stale once its age exceeds 240 s. Allow the boundary
         # millisecond, as on the immediate send path.
@@ -249,8 +283,10 @@ class OutboundRelay:
         expired = "partial" if started else "stale"
         backoff = 1.0
         while True:
-            if membership.paused:
+            if self._paused_since(pause_count):
                 return "paused"
+            if not membership.startup_passed:
+                return "failed"
             if membership.can_send():
                 if not started and self._wall_clock() * 1000 - oldest_ts > _MAX_SEND_AGE_MS:
                     return "stale"
@@ -261,7 +297,7 @@ class OutboundRelay:
             try:
                 async with asyncio.timeout(remaining):
                     status = await membership.check()
-                    if status == "paused":
+                    if status == "paused" or self._paused_since(pause_count):
                         return "paused"
                     if membership.can_send():
                         continue
@@ -269,7 +305,7 @@ class OutboundRelay:
                     if remaining > 0:
                         await asyncio.sleep(min(backoff, remaining))
             except TimeoutError:
-                return "paused" if membership.paused else expired
+                return "paused" if self._paused_since(pause_count) else expired
             backoff = min(2 * backoff, _MAX_MEMBERSHIP_BACKOFF)
 
     async def _close(

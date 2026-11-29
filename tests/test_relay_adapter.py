@@ -14,6 +14,7 @@ from henk.channel import base
 from henk.channel.allowlist import AllowlistFilter
 from henk.channel.signal import SignalAdapter, SignalBridgeError, SignalCliRestBridge, _mint_sent_ref
 from henk.config import RelayConfig
+from henk.relay.membership import RelayMembership
 from tests.conftest import FakeBridge
 
 GROUP_ID = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
@@ -31,6 +32,19 @@ SIGNAL_LOGGER = "henk.channel.signal"
 def relay_adapter(bridge, *, owner=OWNER, account=ACCOUNT, members=None, **options):
     relay = RelayConfig("pam", GROUP_ID, (owner,) if members is None else members)
     return SignalAdapter(bridge, owner=owner, account=account, relay=relay, **options)
+
+
+async def verify_relay(adapter, **options):
+    async def read():
+        return frozenset({OWNER, ACCOUNT})
+
+    async def alert(_line):
+        pytest.fail("the scripted roster should match")
+
+    membership = RelayMembership((OWNER,), account=ACCOUNT, read=read, alert=alert, **options)
+    adapter.attach_relay_membership(membership)
+    assert await membership.startup()
+    return membership
 
 
 def group_text(text=TEXT, *, sender=OWNER, group_id=GROUP_ID):
@@ -192,6 +206,7 @@ def test_unconfigured_adapter_still_drops_every_group(group_id, caplog):
 async def test_relay_send_reaches_only_the_configured_group():
     bridge = FakeBridge()
     adapter = relay_adapter(bridge)
+    await verify_relay(adapter)
     outcome, _ = await adapter.send_relay(TEXT)
     assert outcome is base.SendOutcome.DELIVERED
     assert bridge.sends == [(GROUP_ID, TEXT)]
@@ -230,6 +245,7 @@ async def test_relay_send_reference_matches_prompt_reference_for_the_same_timest
     bridge = FakeBridge()
     bridge.send_results = [TARGET_TS, timestamp]
     adapter = relay_adapter(bridge)
+    await verify_relay(adapter)
     prompt = await adapter.send_prompt(base.ApprovalPrompt("Approve a test", "test", ()))
 
     outcome, ref = await adapter.send_relay(TEXT)
@@ -250,6 +266,7 @@ async def test_failed_relay_send_retries_without_sending_a_failure_notice():
         pass
 
     adapter = relay_adapter(bridge, sleep=no_delay)
+    await verify_relay(adapter)
     outcome, ref = await adapter.send_relay(TEXT)
     assert outcome is base.SendOutcome.FAILED
     assert ref is None
@@ -273,6 +290,7 @@ async def test_relay_send_waits_for_the_entire_direct_reply():
 
     bridge = HoldingBridge()
     adapter = relay_adapter(bridge, safe_length=4)
+    await verify_relay(adapter)
     reply = asyncio.create_task(adapter.send("aaaabbbb"))
     relay = None
     try:
@@ -559,6 +577,7 @@ async def test_successful_bridge_send_with_garbage_timestamp_stays_delivered(
     adapter = relay_adapter(bridge)
 
     if send_kind == "relay":
+        await verify_relay(adapter)
         assert await adapter.send_relay(TEXT) == (base.SendOutcome.DELIVERED, None)
     else:
         prompt = await adapter.send_prompt(base.ApprovalPrompt("Approve a test", "test", ()))
@@ -689,6 +708,8 @@ async def test_second_adapter_sends_only_to_its_own_configured_group():
         relay=RelayConfig("pam", second_group, (OWNER,)),
     )
 
+    await verify_relay(first)
+    await verify_relay(second)
     assert (await first.send_relay("first adapter"))[0] is base.SendOutcome.DELIVERED
     assert (await second.send_relay("second adapter"))[0] is base.SendOutcome.DELIVERED
     assert [(call["recipient"], call["text"]) for call in bridge.send_attempts] == [
@@ -712,6 +733,7 @@ async def test_partial_relay_send_returns_second_reference_and_logs_no_chunk_tex
     bridge.send_results = [MESSAGE_TS, TARGET_TS]
     bridge.send_faults = [None, None] + [SignalBridgeError(f"rejected {third}")] * 3
     adapter = relay_adapter(bridge, safe_length=4, sleep=lambda _: asyncio.sleep(0))
+    await verify_relay(adapter)
 
     with caplog.at_level(logging.DEBUG):
         outcome, reference = await adapter.send_relay(first + second + third)
@@ -741,6 +763,7 @@ async def test_direct_reply_waits_for_the_entire_relay_send():
 
     bridge = HoldingBridge()
     adapter = relay_adapter(bridge, safe_length=4)
+    await verify_relay(adapter)
     relay = asyncio.create_task(adapter.send_relay("aaaabbbb"))
     reply = None
     try:

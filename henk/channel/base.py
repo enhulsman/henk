@@ -189,11 +189,14 @@ class ChannelAdapter(Protocol):
         """
         ...
 
-    async def send_relay(self, text: str) -> tuple[SendOutcome, str | None]:
+    async def send_relay(self, text: str, *, check_first_send=None) -> tuple[SendOutcome, str | None]:
         """Send text for the relay only, to its fixed configured destination.
 
         Return the delivery outcome and the last sent chunk's opaque reference,
         if the channel reported one. Send without a failure notice.
+        If provided, call the synchronous, zero-argument freshness check
+        immediately before the first bridge attempt. It may raise to withhold
+        the send, and its exception is propagated to the caller.
         """
         ...
 
