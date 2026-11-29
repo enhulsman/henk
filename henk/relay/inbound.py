@@ -13,13 +13,15 @@ import httpx
 from henk.app import MatchedRelayReaction, RelayQueue
 from henk.audit.logger import AuditLog
 from henk.audit.relay import RelayReceipts
-from henk.channel.base import NotRelayable, RelayMessage, SendOutcome
+from henk.channel.base import NotRelayable, RelayMembershipChanged, RelayMessage, SendOutcome
 from henk.relay.envelope import INBOX, EnvelopeError, build_envelope, serialize_envelope
+from henk.relay.membership import RelayMembership, RelaySendBlocked
 
 logger = logging.getLogger(__name__)
 
 _MAX_WAIT = 600
 _MAX_BACKOFF = 30
+_PublishOutcome = Literal["published", "paused", "lost"]
 _Notice = Literal["not_passed", "lost"]
 _NOTICES: dict[_Notice, tuple[str, int]] = {
     "not_passed": (
@@ -78,6 +80,7 @@ class InboundRelay:
         timeout: float = 10.0,
         clock: Callable[[], float] = monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        membership: RelayMembership | None = None,
     ) -> None:
         if not isinstance(key, bytes) or len(key) != 32:
             raise ValueError("invalid relay key")
@@ -89,11 +92,17 @@ class InboundRelay:
         self._timeout = timeout
         self._clock = clock
         self._sleep = sleep
+        self._membership = membership
         self._notice_tasks: dict[_Notice, asyncio.Task[None]] = {}
         self._last_notice: dict[_Notice, float] = {}
         self.receipts: RelayReceipts = _InboundReceipts(
             audit, lambda: self._schedule_notice("lost")
         )
+
+    def membership_changed(self, item: RelayMembershipChanged) -> None:
+        """Dispatch invalidates permission before returning to the receive loop."""
+        if self._membership is not None:
+            self._membership.invalidate()
 
     def not_relayable(self, item: NotRelayable) -> None:
         """Record a refusal synchronously and schedule its fixed group line."""
@@ -118,6 +127,12 @@ class InboundRelay:
             await asyncio.gather(*self._notice_tasks.values())
 
     async def _publish_text(self, item: RelayMessage, waited: float) -> None:
+        if self._membership is not None and self._membership.paused:
+            self.receipts.inbound(
+                outcome="paused", kind="text", byte_length=len(item.text.encode("utf-8")),
+            )
+            return
+
         # The hold counts from arrival at Henk: `waited` is the time the item
         # spent in the queue, behind the head included. The Signal timestamp
         # plays no part, so late delivery or a phone clock that is off costs
@@ -135,30 +150,35 @@ class InboundRelay:
             return
 
         try:
-            published = await self._publish_until(body, deadline)
+            outcome = await self._publish_until(body, deadline)
         except asyncio.CancelledError:
             self._record_lost_text(item, envelope.id)
             raise
 
-        if published:
+        if outcome == "lost":
+            self._record_lost_text(item, envelope.id)
+        else:
             self.receipts.inbound(
-                outcome="published", envelope_id=envelope.id, kind="text",
+                outcome=outcome, envelope_id=envelope.id, kind="text",
                 byte_length=len(item.text.encode("utf-8")),
             )
-        else:
-            self._record_lost_text(item, envelope.id)
 
-    async def _publish_until(self, body: bytes, deadline: float) -> bool:
+    async def _publish_until(self, body: bytes, deadline: float) -> _PublishOutcome:
         backoff = 1.0
         said = False
         while (remaining := deadline - self._clock()) > 0:
             try:
                 async with asyncio.timeout(remaining):
-                    response = await self._client.post(
-                        self._url, content=body, headers=self._headers,
-                        timeout=self._timeout, follow_redirects=False,
-                    )
-                    response.raise_for_status()
+                    status = "allowed" if self._membership is None else await self._membership.check()
+                    if status == "paused":
+                        return "paused"
+                    if status == "allowed" and self._clock() < deadline:
+                        response = await self._client.post(
+                            self._url, content=body, headers=self._headers,
+                            timeout=self._timeout, follow_redirects=False,
+                        )
+                        response.raise_for_status()
+                        return "published"
             except Exception as exc:  # noqa: BLE001
                 # Transport exceptions may include the request or response body:
                 # say why once per message, by status or class alone.
@@ -169,14 +189,11 @@ class InboundRelay:
                     else:
                         reason = type(exc).__name__
                     logger.warning("inbound Pam relay publish failed, retrying (%s)", reason)
-            else:
-                return True
-
             remaining = deadline - self._clock()
             if remaining > 0:
                 await self._sleep(min(backoff, remaining))
             backoff = min(2 * backoff, _MAX_BACKOFF)
-        return False
+        return "lost"
 
     def shutdown(self, queue: RelayQueue) -> None:
         """Record waiting items as lost and schedule the notice.
@@ -219,11 +236,18 @@ class InboundRelay:
 
     async def _send_notice(self, line: _Notice) -> None:
         text, _ = _NOTICES[line]
-        self._last_notice[line] = self._clock()
+        if self._membership is not None and (
+            self._membership.paused or await self._membership.check() != "allowed"
+        ):
+            return
+        started = self._clock()
         try:
             outcome, _ = await self._channel.send_relay(text)
+        except RelaySendBlocked:
+            return
         except Exception:
             outcome = SendOutcome.FAILED
+        self._last_notice[line] = started
         if outcome is not SendOutcome.DELIVERED:
             logger.warning("inbound Pam relay notice failed (%s)", line)
         self.receipts.notice(

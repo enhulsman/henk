@@ -32,6 +32,7 @@ from henk.channel.base import (
     split_message,
 )
 from henk.relay.envelope import inbox_text_fits
+from henk.relay.membership import RelayMembership, RelaySendBlocked
 
 if TYPE_CHECKING:
     from henk.config import RelayConfig
@@ -160,6 +161,7 @@ class SignalAdapter:
         self._account = account
         self._owner = owner
         self._relay = relay
+        self._relay_membership: RelayMembership | None = None
         self._safe_length = safe_length
         self._backoff_base = backoff_base
         self._max_backoff = max_backoff
@@ -236,11 +238,24 @@ class SignalAdapter:
         )
         return outcome
 
+    async def read_relay_members(self) -> frozenset[str] | None:
+        """Return the configured group's verified, normalized identities.
+
+        Owner probe 7.5 must confirm the bridge endpoint, group ID form and
+        identity translation before a roster can be trusted.
+        """
+        return None
+
+    def attach_relay_membership(self, membership: RelayMembership) -> None:
+        """Bind the membership shared by the relay workers before starting them."""
+        self._relay_membership = membership
+
     async def send_relay(self, text: str) -> tuple[SendOutcome, str | None]:
         """Send to the configured relay group without a failure notice.
 
         If split, the reference names the last successfully sent chunk, when
         the bridge provides its timestamp. With no relay, no send is attempted.
+        RelaySendBlocked lets callers recheck membership after releasing the lock.
         """
         relay = self._relay
         if relay is None or not isinstance(relay.group_id, str) or not relay.group_id.strip():
@@ -287,7 +302,13 @@ class SignalAdapter:
             return SendOutcome.FAILED, None
         last_timestamp = None
         for index, chunk in enumerate(chunks):
-            delivered, timestamp = await self._send_with_retry(chunk, to_relay=to_relay)
+            try:
+                delivered, timestamp = await self._send_with_retry(chunk, to_relay=to_relay)
+            except RelaySendBlocked:
+                if not index:
+                    raise
+                # A caller cannot safely resend a part whose first chunks arrived.
+                return SendOutcome.PARTIAL, last_timestamp
             if not delivered:
                 # A chunk failed permanently. Do NOT silently truncate: stop
                 # (later chunks would arrive out of order) and tell the owner the
@@ -338,7 +359,10 @@ class SignalAdapter:
         recipient = self._relay.group_id if to_relay else self._owner
         extra = {"styled": True} if styled else {}
         attempt = 0
+        membership = self._relay_membership if to_relay else None
         while True:
+            if membership is not None and not membership.can_send():
+                raise RelaySendBlocked
             try:
                 returned = await self._bridge.send(recipient, text, **extra)
                 return True, returned

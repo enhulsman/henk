@@ -38,11 +38,13 @@ from henk.relay.envelope import (
     serialize_envelope,
 )
 from henk.relay.guard import RunawayGuard
+from henk.relay.membership import RelayMembership, RelaySendBlocked
 
 
 _LOG = logging.getLogger(__name__)
 _PART_WAIT_SECONDS = 5
 _MAX_SEND_AGE_MS = 240_000
+_MAX_MEMBERSHIP_BACKOFF = 30
 _SEEN_RETENTION_SECONDS = 72 * 3600
 
 _ClosedOutcome = Literal["sent", "partial", "stale", "paused", "failed"]
@@ -110,6 +112,7 @@ class OutboundRelay:
         timeout: float = 10.0,
         clock: Callable[[], float] = monotonic,
         wall_clock: Callable[[], float] = time,
+        membership: RelayMembership | None = None,
     ) -> None:
         if not isinstance(key, bytes) or len(key) != 32:
             raise ValueError("invalid relay key")
@@ -124,6 +127,7 @@ class OutboundRelay:
         self._timeout = timeout
         self._clock = clock
         self._wall_clock = wall_clock
+        self._membership = membership
         self._lock = asyncio.Lock()
         self._pending: dict[str, _Batch] = {}
         self._seen = _load_seen(self._seen_path)
@@ -190,7 +194,8 @@ class OutboundRelay:
 
     async def _send(self, ident: str, batch: _Batch) -> OutboundCompletion:
         oldest_ts = min(part.ts for part in batch.parts.values())
-        if self._guard.tripped:
+        membership = self._membership
+        if self._guard.tripped or (membership is not None and membership.paused):
             return await self._close(ident, batch, "paused", 0, {})
         if self._wall_clock() * 1000 - oldest_ts > _MAX_SEND_AGE_MS:
             return await self._close(ident, batch, "stale", 0, {})
@@ -199,13 +204,27 @@ class OutboundRelay:
         sent_refs: dict[str, str] = {}
         adapter_partial = False
         for index, part in sorted(batch.parts.items()):
-            if not await self._guard.allows_send():
-                return await self._close(ident, batch, "paused", parts_sent, sent_refs)
-            try:
-                delivery, reference = await self._channel.send_relay(part.text)
-            except Exception:
-                _LOG.warning("Pam relay send failed")
-                delivery, reference = SendOutcome.FAILED, None
+            while True:
+                if membership is not None:
+                    withheld = await self._wait_for_membership(
+                        membership, oldest_ts, bool(parts_sent or adapter_partial),
+                    )
+                    if withheld is not None:
+                        return await self._close(ident, batch, withheld, parts_sent, sent_refs)
+                if not await self._guard.allows_send():
+                    return await self._close(ident, batch, "paused", parts_sent, sent_refs)
+                try:
+                    delivery, reference = await self._channel.send_relay(part.text)
+                except RelaySendBlocked:
+                    # A group update or expiry won the race for the adapter lock.
+                    # Refresh only after the adapter has released that lock.
+                    if membership is not None:
+                        continue
+                    delivery, reference = SendOutcome.FAILED, None
+                except Exception:
+                    _LOG.warning("Pam relay send failed")
+                    delivery, reference = SendOutcome.FAILED, None
+                break
             if reference is not None:
                 sent_refs[str(index)] = reference
             if delivery is SendOutcome.DELIVERED:
@@ -220,6 +239,38 @@ class OutboundRelay:
         else:
             outcome = "failed"
         return await self._close(ident, batch, outcome, parts_sent, sent_refs)
+
+    async def _wait_for_membership(
+        self, membership: RelayMembership, oldest_ts: int, started: bool,
+    ) -> _ClosedOutcome | None:
+        # An envelope is stale once its age exceeds 240 s. Allow the boundary
+        # millisecond, as on the immediate send path.
+        deadline = (oldest_ts + _MAX_SEND_AGE_MS + 1) / 1000
+        expired = "partial" if started else "stale"
+        backoff = 1.0
+        while True:
+            if membership.paused:
+                return "paused"
+            if membership.can_send():
+                if not started and self._wall_clock() * 1000 - oldest_ts > _MAX_SEND_AGE_MS:
+                    return "stale"
+                return None
+            remaining = deadline - self._wall_clock()
+            if remaining <= 0:
+                return expired
+            try:
+                async with asyncio.timeout(remaining):
+                    status = await membership.check()
+                    if status == "paused":
+                        return "paused"
+                    if membership.can_send():
+                        continue
+                    remaining = deadline - self._wall_clock()
+                    if remaining > 0:
+                        await asyncio.sleep(min(backoff, remaining))
+            except TimeoutError:
+                return "paused" if membership.paused else expired
+            backoff = min(2 * backoff, _MAX_MEMBERSHIP_BACKOFF)
 
     async def _close(
         self, ident: str, batch: _Batch, outcome: _ClosedOutcome, parts_sent: int,

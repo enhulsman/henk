@@ -180,19 +180,37 @@ async def test_ten_minute_deadline_expires_head_and_messages_queued_behind_it(ri
 
 async def test_held_publish_is_lost_at_the_arrival_deadline(rig, monkeypatch):
     loop = asyncio.get_running_loop()
-    loop_time = loop.time
+    start = loop.time()
     # The POST starts with one second left. Advance both the worker clock and
     # asyncio's timeout clock while the transport stays blocked.
-    monkeypatch.setattr(loop, "time", lambda: loop_time() + rig.clock.elapsed)
-
-    def reach_deadline():
-        rig.clock.elapsed += 1
+    monkeypatch.setattr(loop, "time", lambda: start + rig.clock.elapsed)
 
     rig.ntfy.hold = True
-    rig.ntfy.on_hold = reach_deadline
+    cancelled = asyncio.Event()
+    wait = rig.ntfy.release.wait
+
+    async def held_post():
+        try:
+            await wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(rig.ntfy.release, "wait", held_post)
     rig.add(age=599)
     deadline = rig.clock.time() + 1
-    await rig.drain()
+    async with rig.running():
+        await rig.ntfy.started.wait()
+        rig.clock.elapsed = 0.999
+        for _ in range(4):
+            await asyncio.sleep(0)
+        assert not cancelled.is_set()
+        assert rig.records("in") == []
+        rig.clock.elapsed = 1
+        for _ in range(4):
+            await asyncio.sleep(0)
+        assert cancelled.is_set()
+        await rig.queue.join()
 
     assert [at for at, _ in rig.ntfy.requests] == [0]
     assert rig.ntfy.published == []
@@ -252,10 +270,20 @@ async def test_many_losses_give_one_line_per_ten_minutes(rig):
     assert rig.ntfy.requests == []
 
 
-async def test_graceful_stop_marks_active_and_queued_messages_lost(rig, caplog):
+async def test_graceful_stop_marks_active_and_queued_messages_lost(rig, caplog, monkeypatch):
     caplog.set_level(logging.DEBUG)
     rig.ntfy.hold = True
-    for text in ("a", "bb", "ccc"):
+    texts = ("first-loss-canary", "second-loss-canary", "third-loss-canary")
+    loss_counts = []
+    record_inbound = rig.worker.receipts.inbound
+
+    def capture_loss(**fields):
+        if fields["outcome"] == "lost":
+            loss_counts.append(sum("lost" in r.getMessage().lower() for r in caplog.records))
+        return record_inbound(**fields)
+
+    monkeypatch.setattr(rig.worker.receipts, "inbound", capture_loss)
+    for text in texts:
         rig.add(text)
     async with rig.running():
         async with asyncio.timeout(2):
@@ -265,11 +293,13 @@ async def test_graceful_stop_marks_active_and_queued_messages_lost(rig, caplog):
     await rig.queue.join()
     assert rig.ntfy.published == []
     assert [(r["outcome"], r["byte_length"]) for r in rig.records("in")] == [
-        ("lost", 1), ("lost", 2), ("lost", 3),
+        ("lost", len(text.encode("utf-8"))) for text in texts
     ]
     assert rig.channel.lines == [LOST]
     loss_lines = [r.getMessage() for r in caplog.records if "lost" in r.getMessage().lower()]
     assert loss_lines == ["inbound Pam relay text lost"] * 3
+    assert loss_counts == [1, 2, 3]
+    assert all(text not in caplog.text for text in texts)
 
 
 @pytest.mark.parametrize("create_worker", [False, True], ids=["never-started", "cancelled-first"])
@@ -288,11 +318,12 @@ async def test_shutdown_drains_even_if_worker_never_ran(rig, create_worker):
 
     rig.worker.shutdown(rig.queue)
     assert rig.channel.lines == []
-    await asyncio.sleep(0)
+    assert rig.queue.empty()
     (receipt,) = rig.records("in")
     assert (receipt["outcome"], receipt["kind"], receipt["byte_length"]) == (
         "lost", "text", len(item.text.encode("utf-8")),
     )
+    await asyncio.sleep(0)
     assert rig.channel.lines == [LOST]
 
     rig.worker.shutdown(rig.queue)
