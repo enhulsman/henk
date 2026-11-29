@@ -522,8 +522,9 @@ class OutboxSubscriber:
     """Consume Pam's stream independently of event intake and its recorder.
 
     The sender must be constructed before starting the subscription so its seen
-    state is already loaded. ``on_ack(ref, ts)`` runs for each observed verified
-    ack. ``on_text(id, ts)`` runs before assembly and the send-time checks.
+    state is already loaded. The presence callbacks receive metadata only.
+    ``on_ack(ref, ts)`` runs for each verified ack. ``on_text(id, ts)`` runs
+    for every verified text part, before assembly and the send-time checks.
     """
 
     def __init__(
@@ -669,7 +670,7 @@ class OutboxSubscriber:
                 await self._on_text(envelope.id, envelope.ts)
             self._sender._collect(frame, envelope, arrived_at, pause_state)
             return
-        if envelope is not None and self._on_ack is not None:
+        if envelope is not None and envelope.kind == "ack" and self._on_ack is not None:
             await self._on_ack(envelope.ref, envelope.ts)
         # Discards and verified acks have no outbound outcome receipt.
         self._frames[frame_id] = True

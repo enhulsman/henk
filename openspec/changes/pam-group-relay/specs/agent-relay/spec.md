@@ -503,6 +503,12 @@ The line is:
 Only an authenticated `ack` whose `ref` names a relayed message or relayed reaction Henk
 still holds SHALL end the period. Each line SHALL be receipted as a `relay` record with direction `notice`.
 
+A line that falls due while Henk may not send to the group (the relay is paused for a
+membership mismatch, or the member list is not verified) SHALL NOT be sent then. The period
+has begun all the same. The line SHALL be sent once, at the first moment sending to the
+group is allowed again, unless an authenticated `ack` naming a held message or held reaction
+has ended the period by then.
+
 #### Scenario: No ack, one line
 - **WHEN** the owner sends a relay message and no ack for it arrives within 60 seconds
 - **THEN** the exact not-answering line is sent to the relay group once, and a `relay` record with direction `notice` exists
@@ -534,6 +540,14 @@ still holds SHALL end the period. Each line SHALL be receipted as a `relay` reco
 #### Scenario: A busy Pam is not called silent
 - **WHEN** the owner sends three relay messages in a row, Pam acks all three at once, and answers one every 4 minutes
 - **THEN** no not-answering line is sent, because each answer is a fresh sign of life
+
+#### Scenario: A line due during a pause is said at the resume
+- **WHEN** a relayed message goes unacknowledged for 60 seconds while the relay is paused for a membership mismatch, and the relay later resumes with still no ack for it
+- **THEN** nothing is sent to the group during the pause, and the exact not-answering line is sent once at the resume
+
+#### Scenario: An ack during the pause cancels the waiting line
+- **WHEN** a not-answering line is waiting for a paused relay to resume, and an ack naming the held message arrives before the resume
+- **THEN** no not-answering line is sent at the resume
 
 ### Requirement: Henk speaks in the relay group only in three fixed lines
 Henk's own unprompted messages to the owner SHALL remain exactly two classes: event triage

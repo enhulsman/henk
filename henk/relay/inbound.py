@@ -16,6 +16,7 @@ from henk.audit.relay import RelayReceipts
 from henk.channel.base import NotRelayable, RelayMembershipChanged, RelayMessage, SendOutcome
 from henk.relay.envelope import INBOX, EnvelopeError, build_envelope, serialize_envelope
 from henk.relay.membership import RelayMembership, RelaySendBlocked
+from henk.relay.presence import RelayPresence
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,7 @@ class InboundRelay:
         clock: Callable[[], float] = monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         membership: RelayMembership | None = None,
+        presence: RelayPresence | None = None,
     ) -> None:
         if not isinstance(key, bytes) or len(key) != 32:
             raise ValueError("invalid relay key")
@@ -95,6 +97,7 @@ class InboundRelay:
         self._clock = clock
         self._sleep = sleep
         self._membership = membership
+        self._presence = presence
         self._notice_tasks: dict[_Notice, asyncio.Task[bool]] = {}
         self._last_notice: dict[_Notice, float] = {}
         self._lost_pending = asyncio.Event()
@@ -160,27 +163,36 @@ class InboundRelay:
             self.not_relayable(NotRelayable())
             return
 
+        outcome: _PublishOutcome = "lost"
         try:
-            outcome = await self._publish_until(body, arrived_at, deadline)
-        except asyncio.CancelledError:
-            self._record_lost_text(item, envelope.id)
-            raise
-
-        if outcome == "lost":
-            self._record_lost_text(item, envelope.id)
-        else:
-            self.receipts.inbound(
-                outcome=outcome, envelope_id=envelope.id, kind="text",
-                byte_length=len(item.text.encode("utf-8")),
+            outcome = await self._publish_until(
+                body, arrived_at, deadline, envelope.id, item.channel_ref,
             )
+        finally:
+            if self._presence is not None:
+                if self._presence.publishing_text_acknowledged:
+                    outcome = "published"
+                self._presence.finish_text(published=outcome == "published")
+            if outcome == "lost":
+                self._record_lost_text(item, envelope.id)
+            else:
+                self.receipts.inbound(
+                    outcome=outcome, envelope_id=envelope.id, kind="text",
+                    byte_length=len(item.text.encode("utf-8")),
+                )
 
     async def _publish_until(
         self, body: bytes, arrived_at: float, deadline: float,
+        ident: str, channel_ref: str | None,
     ) -> _PublishOutcome:
         backoff = 1.0
         said = False
         membership = self._membership
+        presence = self._presence
+        started = False
         while (remaining := deadline - self._clock()) > 0:
+            if presence is not None and presence.publishing_text_acknowledged:
+                return "published"
             try:
                 async with asyncio.timeout(remaining):
                     if membership is not None:
@@ -188,6 +200,9 @@ class InboundRelay:
                         if status == "paused" or membership.was_paused_since(arrived_at):
                             return "paused"
                     if (membership is None or membership.startup_passed) and self._clock() < deadline:
+                        if presence is not None and not started:
+                            presence.begin_text(ident, channel_ref)
+                            started = True
                         response = await self._client.post(
                             self._url, content=body, headers=self._headers,
                             timeout=self._timeout, follow_redirects=False,
@@ -195,6 +210,8 @@ class InboundRelay:
                         response.raise_for_status()
                         return "published"
             except Exception as exc:  # noqa: BLE001
+                if presence is not None and presence.publishing_text_acknowledged:
+                    return "published"
                 # Transport exceptions may include the request or response body:
                 # say why once per message, by status or class alone.
                 if not said:

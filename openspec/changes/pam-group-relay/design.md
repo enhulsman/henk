@@ -715,6 +715,12 @@ verbatim, then the replacement.
 
 ## Risks / Trade-offs
 
+A reply of Pam's that arrives during a membership pause can be posted just after the pause
+ends, when the pause ends in the instant between the stream handing over the message and
+Henk noting the pause state. It never reaches a group that fails the member check, because
+that check is the last step before every post. The owner accepted this on 29 Nov 2026
+instead of a further change to the send path.
+
 - **[Pam's messages show under Henk's profile name in the group]** → Stated in the proposal.
   One number cannot have two names.
 - **[The vps can delay or drop relay traffic]** → The MAC stops forgery and redirection, not
