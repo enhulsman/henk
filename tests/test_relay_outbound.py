@@ -444,3 +444,40 @@ async def test_guard_trips_on_the_31st_successful_part_and_pauses_later_texts(
     assert rig.audit()[-2]["parts_sent"] == (2 if parts == 4 else 0)
     assert rig.audit()[-2]["outcome"] == rig.audit()[-1]["outcome"] == "paused"
     assert rig.audit()[-2]["ack_published"] is rig.audit()[-1]["ack_published"] is False
+
+
+@pytest.mark.parametrize("close_with", ["accept", "expire"])
+async def test_seen_write_failure_does_not_resend_in_the_same_sender(rig, monkeypatch, close_with):
+    from henk.relay.outbound import SeenStateError
+
+    reply = rig.envelope(part=(1, 1) if close_with == "accept" else (1, 2))
+
+    def fail(_source, _destination):
+        raise OSError("simulated seen write failure")
+
+    if close_with == "expire":
+        assert await rig.sender.accept("first", reply) == ()
+        rig.clock.elapsed = 5
+
+    with monkeypatch.context() as patch:
+        patch.setattr("henk.relay.outbound.os.replace", fail)
+        with pytest.raises(SeenStateError):
+            if close_with == "accept":
+                await rig.sender.accept("first", reply)
+            else:
+                await rig.sender.expire()
+
+    assert rig.events == [("group", TEXT)]
+    assert not rig.seen_path.exists()
+    assert rig.audit() == []
+    rig.clock.elapsed += 6
+    assert await rig.sender.expire() == ()
+
+    def check_seen_before_ack():
+        assert rig.seen()[reply.id]["outcome"] == "sent"
+
+    rig.ack_hook = check_seen_before_ack
+    result, = await rig.sender.accept("duplicate", reply)
+    assert result.outcome == ("duplicate" if close_with == "accept" else "late")
+    assert result.ack_published is (close_with == "accept")
+    assert [text for kind, text in rig.events if kind == "group"] == [TEXT]

@@ -84,11 +84,15 @@ class EventStreamError(Exception):
         self.status = status
 
 
+class _LivenessTimeout(EventStreamError):
+    """An internally constructed, body-free liveness diagnostic."""
+
+
 class EventStream(Protocol):
     """Minimal transport contract: yield raw ntfy frames from ``since`` onward.
 
     An async *generator*, not merely an iterator: the intake loop closes each
-    connection's generator explicitly (see :meth:`EventIntake.events`), because a
+    connection's generator explicitly (see :meth:`ResumableEventStream.messages`), because a
     liveness trip abandons it while it is suspended mid-read.
     """
 
@@ -97,8 +101,14 @@ class EventStream(Protocol):
         ...
 
 
-class EventIntake:
-    """Adapts an :class:`EventStream` into a resilient stream of ``Event``s."""
+class ResumableEventStream:
+    """Reconnect an EventStream and yield its raw message frames.
+
+    The consumer controls the resume point. Control frames contribute to
+    transport health without reaching the consumer or updating the cursor.
+    """
+
+    _redact_diagnostics = True
 
     def __init__(
         self,
@@ -160,14 +170,18 @@ class EventIntake:
         self._last_report_mono = mono_clock()
         self._frames_since_report = 0
 
-    async def events(
+    def set_offset(self, offset: str) -> None:
+        """Use the consumer's completed watermark for the next subscribe."""
+        self._last_id = offset
+
+    async def messages(
         self,
         *,
         on_subscribe: Callable[[], None] | None = None,
         on_keepalive: Callable[[], None] | None = None,
         on_unsubscribe: Callable[[], None] | None = None,
-    ) -> AsyncIterator[Event]:
-        """Yield events forever, reconnecting with backoff + ``since`` on error.
+    ) -> AsyncGenerator[dict, None]:
+        """Yield raw messages, reconnecting with backoff and the current cursor.
 
         The retrieval loop is desugared out of ``async for`` because that form has
         no syntactic place for a per-retrieval timeout, and wrapping the whole
@@ -232,7 +246,7 @@ class EventIntake:
                                 # point it fires, with status=None so
                                 # _is_since_rejection can never misread it and
                                 # _recoveries is untouched.
-                                raise EventStreamError(
+                                raise _LivenessTimeout(
                                     f"{LIVENESS_TRIP_MARKER}: nothing delivered in the "
                                     f"remaining {remaining:.0f}s of the "
                                     f"{self._liveness_deadline:.0f}s liveness deadline "
@@ -241,21 +255,21 @@ class EventIntake:
                                 ) from exc
 
                             # Liveness accounting reads raw["event"] ONLY, and runs
-                            # BEFORE the _convert/continue guard so control frames
+                            # BEFORE the message-only guard so control frames
                             # reach it. It must never write _last_id: ntfy control
                             # frames carry an `id`, and writing one into the cursor is
                             # either 400ed (retention replay + owner DM) or accepted,
                             # silently skipping every message since.
+                            if not isinstance(raw, dict):
+                                raise EventStreamError("ntfy frame was not an object")
                             if raw.get("event") != "open":
                                 self._note_proof_of_life()
                             if raw.get("event") == "keepalive":
                                 self._notify(on_keepalive, "on_keepalive")
 
-                            event = self._convert(raw)
-                            if event is None:
+                            if raw.get("event") != "message":
                                 continue
-                            self._last_id = event.id or self._last_id
-                            yield event
+                            yield raw
                             # Advance the anchor AFTER the yield returns, so consumer
                             # latency is not charged against liveness: liveness
                             # measures whether the stream is delivering, not how fast
@@ -277,14 +291,7 @@ class EventIntake:
                         # back to a full retention replay: bounded, and
                         # cooldown/cap absorb the repeats.
                         self._recoveries += 1
-                        logger.error(
-                            "ntfy rejected since=%s (HTTP %s); replaying all "
-                            "retained events instead so intake cannot wedge on a "
-                            "bad checkpoint (recovery #%d)",
-                            self._last_id,
-                            exc.status,
-                            self._recoveries,
-                        )
+                        self._log_since_rejection()
                         self._last_id = RETENTION_REPLAY_SINCE
                         if self._recoveries == 1:
                             # The expected case: one bad checkpoint, one notice,
@@ -297,7 +304,10 @@ class EventIntake:
                         # DM-storming the owner and rewriting a suppression record
                         # per replayed event into the unrotated audit log. Notify
                         # once, then pace it by falling through to the backoff.
-                    await self._backoff(f"event stream failed ({exc})")
+                    reason = "event stream failed"
+                    if not self._redact_diagnostics or isinstance(exc, _LivenessTimeout):
+                        reason = f"{reason} ({exc})"
+                    await self._backoff(reason)
                 else:
                     # Clean end of stream (rare for a long poll). It takes the
                     # backoff path unconditionally: a healthy stream's keepalives
@@ -317,14 +327,15 @@ class EventIntake:
                 # which is why the coordinator's pump must hold and close it too.
                 await agen.aclose()
 
-    @staticmethod
-    def _notify(callback: Callable[[], None] | None, name: str) -> None:
+    def _notify(self, callback: Callable[[], None] | None, name: str) -> None:
         if callback is None:
             return
         try:
             callback()
         except Exception:  # noqa: BLE001 - an observer must never kill intake
-            logger.warning("intake %s callback failed", name, exc_info=True)
+            logger.warning(
+                "intake %s callback failed", name, exc_info=not self._redact_diagnostics,
+            )
 
     def _note_proof_of_life(self) -> None:
         """Record a proof-of-life frame: any frame whose ``event`` is not ``open``.
@@ -403,7 +414,7 @@ class EventIntake:
             level,
             "%s; reconnecting from since=%s in %.1fs",
             reason,
-            self._last_id,
+            "[redacted]" if self._redact_diagnostics else self._last_id,
             delay,
         )
         await self._sleep(delay)
@@ -421,13 +432,52 @@ class EventIntake:
             and self._last_id != RETENTION_REPLAY_SINCE
         )
 
+    def _log_since_rejection(self) -> None:
+        logger.error(
+            "ntfy rejected since=%s (HTTP 400); replaying all "
+            "retained events instead so intake cannot wedge on a "
+            "bad checkpoint (recovery #%d)",
+            "[redacted]" if self._redact_diagnostics else self._last_id,
+            self._recoveries,
+        )
+
     async def _notify_since_rejected(self) -> None:
         if self._on_since_rejected is None:
             return
         try:
             await self._on_since_rejected()
         except Exception:  # noqa: BLE001 - best effort; must never kill intake
-            logger.warning("failed to send since-rejected notice", exc_info=True)
+            logger.warning(
+                "failed to send since-rejected notice", exc_info=not self._redact_diagnostics,
+            )
+
+
+class EventIntake(ResumableEventStream):
+    """Convert ntfy messages to events and track the last event handed on."""
+
+    _redact_diagnostics = False
+
+    async def events(
+        self,
+        *,
+        on_subscribe: Callable[[], None] | None = None,
+        on_keepalive: Callable[[], None] | None = None,
+        on_unsubscribe: Callable[[], None] | None = None,
+    ) -> AsyncIterator[Event]:
+        """Yield events with the coordinator's catch-up callbacks."""
+        messages = self.messages(
+            on_subscribe=on_subscribe, on_keepalive=on_keepalive,
+            on_unsubscribe=on_unsubscribe,
+        )
+        try:
+            async for raw in messages:
+                event = self._convert(raw)
+                if event is not None:
+                    if event.id:
+                        self.set_offset(event.id)
+                    yield event
+        finally:
+            await messages.aclose()
 
     def _convert(self, raw: Mapping[str, Any]) -> Optional[Event]:
         """Convert a raw ntfy frame to an ``Event``; skip control frames.

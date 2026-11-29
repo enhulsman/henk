@@ -8,19 +8,35 @@ import logging
 import math
 import os
 import tempfile
-from collections.abc import Callable
-from contextlib import suppress
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, suppress
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from time import monotonic, time
-from typing import Literal, Protocol, TypedDict
+from typing import Any, Literal, Protocol, TypedDict
 from uuid import UUID
 
 import httpx
 
 from henk.audit.relay import RelayReceipts
 from henk.channel.base import SendOutcome
-from henk.relay.envelope import INBOX, RelayEnvelope, build_envelope, serialize_envelope
+from henk.events.checkpoint import OffsetCheckpoint
+from henk.events.intake import (
+    RETENTION_REPLAY_SINCE,
+    EventStream,
+    NtfyEventStream,
+    ResumableEventStream,
+)
+from henk.relay.envelope import (
+    INBOX,
+    OUTBOX,
+    EnvelopeReceiver,
+    RelayEnvelope,
+    build_envelope,
+    serialize_envelope,
+)
 from henk.relay.guard import RunawayGuard
 
 
@@ -111,6 +127,8 @@ class OutboundRelay:
         self._lock = asyncio.Lock()
         self._pending: dict[str, _Batch] = {}
         self._seen = _load_seen(self._seen_path)
+        self._seen_dirty = False
+        self._seen_write_failures: set[str] = set()
         self._prune_seen()
 
     @property
@@ -128,8 +146,13 @@ class OutboundRelay:
         async with self._lock:
             self._prune_seen()
             completed = await self._expire_due(arrived_at)
-            if (seen := self._seen.get(envelope.id)) is not None:
-                outcome = "duplicate" if seen["outcome"] == "sent" else "late"
+            seen = self._seen.get(envelope.id)
+            if seen is not None or envelope.id in self._seen_write_failures:
+                if self._seen_dirty:
+                    # The subscriber normally stops on a seen write failure. If
+                    # called again, make it durable before any duplicate ack.
+                    self._write_seen(self._seen)
+                outcome = "duplicate" if seen is not None and seen["outcome"] == "sent" else "late"
                 completed.append(await self._receipt(
                     envelope.id, (frame_id,), outcome, (envelope,),
                     parts_total=envelope.part[1], parts_sent=0,
@@ -203,10 +226,14 @@ class OutboundRelay:
         sent_refs: dict[str, str],
     ) -> OutboundCompletion:
         closed_at = self._wall_clock()
-        seen = self._live_seen(closed_at)
-        seen[ident] = {"closed_at": closed_at, "outcome": outcome, "sent_refs": sent_refs}
-        self._write_seen(seen)
+        self._seen[ident] = {"closed_at": closed_at, "outcome": outcome, "sent_refs": sent_refs}
+        self._seen_dirty = True
         del self._pending[ident]
+        try:
+            self._write_seen(self._live_seen(closed_at))
+        except SeenStateError:
+            self._seen_write_failures.add(ident)
+            raise
         return await self._receipt(
             ident, tuple(batch.frames), outcome, tuple(batch.parts.values()),
             parts_total=batch.total, parts_sent=parts_sent,
@@ -273,8 +300,133 @@ class OutboundRelay:
                     temporary.unlink()
         else:
             self._seen = seen
+            self._seen_dirty = False
             return
         raise SeenStateError("could not persist Pam relay seen state")
+
+
+class OutboxSubscriber:
+    """Consume Pam's stream independently of event intake and its recorder.
+
+    The sender must be constructed before starting the subscription so its seen
+    state is already loaded. ``on_ack(ref, ts)`` runs for each observed verified
+    ack. ``on_text(id, ts)`` runs before assembly and the send-time checks.
+    """
+
+    def __init__(
+        self,
+        sender: OutboundRelay,
+        receiver: EnvelopeReceiver,
+        checkpoint: OffsetCheckpoint,
+        *,
+        base_url: str,
+        token: str,
+        stream: EventStream | None = None,
+        on_ack: Callable[[str, int], Awaitable[None]] | None = None,
+        on_text: Callable[[str, int], Awaitable[None]] | None = None,
+        clock: Callable[[], float] = time,
+        mono_clock: Callable[[], float] = monotonic,
+        timeout_ctx: Callable[[float], AbstractAsyncContextManager[Any]] = asyncio.timeout,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        liveness_deadline: float = 135.0,
+    ) -> None:
+        self._sender = sender
+        self._receiver = receiver
+        self._checkpoint = checkpoint
+        self._on_ack = on_ack
+        self._on_text = on_text
+        self._clock = clock
+        self._mono_clock = mono_clock
+        self._timeout_ctx = timeout_ctx
+        initial_offset = checkpoint.read()
+        self._has_resume_point = initial_offset is not None
+        if stream is None:
+            stream = NtfyEventStream(base_url, OUTBOX, token=token)
+        self._stream = ResumableEventStream(
+            stream, initial_offset=initial_offset, clock=clock, mono_clock=mono_clock,
+            timeout_ctx=timeout_ctx, sleep=sleep, liveness_deadline=liveness_deadline,
+        )
+        self._frames: OrderedDict[str, bool] = OrderedDict()
+        self._ready_offset: str | None = None
+
+    async def run(self) -> None:
+        """Run until cancelled or a downstream failure makes progress unsafe."""
+        messages = self._stream.messages(on_subscribe=self._reset_frames)
+        read: asyncio.Task[dict] | None = None
+        try:
+            while True:
+                deadline = self._sender.next_deadline
+                if deadline is not None and deadline <= self._mono_clock():
+                    self._finish(await self._sender.expire())
+                    continue
+                if read is None:
+                    read = asyncio.create_task(anext(messages))
+                if deadline is None:
+                    raw = await read
+                else:
+                    try:
+                        async with self._timeout_ctx(deadline - self._mono_clock()):
+                            # Expiring a batch must leave the subscription and
+                            # its liveness timer running on the same read.
+                            raw = await asyncio.shield(read)
+                    except TimeoutError:
+                        self._finish(await self._sender.expire())
+                        continue
+                read = None
+                await self._receive(raw)
+        finally:
+            if read is not None:
+                read.cancel()
+                await asyncio.gather(read, return_exceptions=True)
+            await messages.aclose()
+
+    def _reset_frames(self) -> None:
+        # Rebuild cursor order from the new connection, including when the
+        # server falls back to retention replay. Pending parts remain in the
+        # sender, whose completions may also refer to the old connection.
+        self._frames.clear()
+        self._ready_offset = None
+
+    async def _receive(self, raw: dict) -> None:
+        frame_id = raw.get("id")
+        if not isinstance(frame_id, str) or not frame_id:
+            return
+        if not self._has_resume_point:
+            # On a cold connection, a disconnect before the first completed
+            # frame also needs a replay to recover the observed backlog.
+            self._stream.set_offset(RETENTION_REPLAY_SINCE)
+            self._has_resume_point = True
+        self._frames.setdefault(frame_id, False)
+        now = self._clock()
+        envelope = await self._receiver.receive(
+            OUTBOX, raw.get("message"), now_ms=int(now * 1000),
+            day=datetime.fromtimestamp(now).date(),
+        )
+        if envelope is not None and envelope.kind == "text":
+            if self._on_text is not None:
+                await self._on_text(envelope.id, envelope.ts)
+            self._finish(await self._sender.accept(frame_id, envelope))
+            return
+        if envelope is not None and self._on_ack is not None:
+            await self._on_ack(envelope.ref, envelope.ts)
+        # Discards and verified acks have no outbound outcome receipt.
+        self._frames[frame_id] = True
+        self._checkpoint_prefix()
+
+    def _finish(self, completions: tuple[OutboundCompletion, ...]) -> None:
+        for completion in completions:
+            if completion.receipt_written:
+                for frame_id in completion.frames:
+                    if frame_id in self._frames:
+                        self._frames[frame_id] = True
+        self._checkpoint_prefix()
+
+    def _checkpoint_prefix(self) -> None:
+        while self._frames and next(iter(self._frames.values())):
+            self._ready_offset, _ = self._frames.popitem(last=False)
+        if self._ready_offset is not None and self._checkpoint.write(self._ready_offset):
+            self._stream.set_offset(self._ready_offset)
+            self._ready_offset = None
 
 
 def _load_seen(path: Path) -> dict[str, _SeenEntry]:
