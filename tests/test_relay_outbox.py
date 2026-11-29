@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -265,8 +265,8 @@ async def test_an_unwritten_receipt_keeps_the_cursor_behind_later_outcomes(outbo
     stream = ScriptedStream([frame("first", first), frame("second", second)])
     async with running(outbox.worker(stream)):
         await stream.idle()
-    assert outbox.sends() == [first.text, second.text]
-    assert [record["envelope_id"] for record in outbox.audit()] == [second.id]
+    assert outbox.sends() == [first.text]
+    assert [record["envelope_id"] for record in outbox.audit()] == []
     assert outbox.checkpoint.read() == "previous"
 
 
@@ -333,7 +333,7 @@ async def test_outbox_part_deadline_fires_after_five_seconds_on_a_silent_connect
         outbox.clock.advance(4.999)
         await asyncio.sleep(0)
         assert outbox.sends() == []
-        assert outbox.checkpoint.read() is None
+        assert outbox.checkpoint.read() == "all"
         outbox.clock.advance(0.001)
         async with asyncio.timeout(2):
             while outbox.checkpoint.read() != "first":
@@ -576,3 +576,287 @@ async def test_seen_state_error_stops_the_subscription_without_advancing(outbox,
     assert outbox.sends() == [TEXT]
     assert outbox.audit() == outbox.requests == []
     assert outbox.checkpoint.read() == "previous"
+
+
+async def wait_for(predicate):
+    for _ in range(1000):
+        if predicate():
+            return
+        await asyncio.sleep(0)
+    assert predicate()
+
+
+@pytest.mark.parametrize("hold", ["bridge", "membership"])
+async def test_reader_assembles_and_observes_callbacks_while_sender_waits(
+    outbox, monkeypatch, hold,
+):
+    from henk.relay.envelope import OUTBOX, build_envelope
+    from henk.relay.membership import RelayMembership
+    from tests.test_relay_outbound import ACCOUNT, GROUP, OWNER
+    from tests.conftest import FakeBridge
+
+    OffsetCheckpoint(outbox.checkpoint_path).write("previous")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def wait():
+        entered.set()
+        await release.wait()
+
+    class HeldBridge(FakeBridge):
+        async def send(self, recipient, text, **kwargs):
+            if text == "held" and hold == "bridge":
+                await wait()
+            return await super().send(recipient, text, **kwargs)
+
+    bridge = HeldBridge()
+    adapter = outbox.adapter(bridge)
+    roster = frozenset({OWNER, ACCOUNT})
+
+    async def read_members():
+        if hold == "membership" and membership.startup_passed and not release.is_set():
+            await wait()
+        return roster
+
+    membership = RelayMembership(
+        (OWNER,), account=ACCOUNT, read=read_members, alert=outbox.notify,
+        clock=outbox.clock.monotonic,
+    )
+    adapter.attach_relay_membership(membership)
+    assert await membership.startup()
+    if hold == "membership":
+        membership.invalidate()
+
+    first = outbox.envelope("held")
+    whole_first = outbox.envelope("whole-first", part=(1, 2))
+    whole_last = outbox.envelope("whole-last", part=(2, 2), earlier=whole_first)
+    expiring = outbox.envelope("expiring", part=(1, 2), age_ms=235_000)
+    late = outbox.envelope("too late", part=(2, 2), earlier=expiring)
+    faster = outbox.envelope("completed ahead of the multipart")
+    ack = build_envelope(OUTBOX, KEY, kind="ack", ref=first.id, ts=first.ts)
+    after_deadline = asyncio.Event()
+    stream = ScriptedStream([
+        frame("held", first), entered, frame("whole-first", whole_first),
+        frame("expiring", expiring), frame("ack", ack), frame("faster", faster),
+        frame("whole-last", whole_last), after_deadline, frame("late", late),
+    ])
+    worker = outbox.worker(stream)
+    monkeypatch.setattr(outbox.sender, "_channel", adapter)
+    monkeypatch.setattr(outbox.sender, "_membership", membership)
+
+    async with running(worker):
+        await wait_for(lambda: len(outbox.texts) == 5)
+        assert outbox.observed_acks == [(first.id, first.ts)]
+        assert outbox.texts == [
+            (item.id, item.ts) for item in (first, whole_first, expiring, faster, whole_last)
+        ]
+        assert bridge.sends == []
+        assert outbox.audit() == []
+        assert outbox.checkpoint.read() == "previous"
+        assert outbox.sender.next_deadline == 5
+        outbox.clock.advance(6)
+        await wait_for(lambda: outbox.sender.next_deadline is None)
+        after_deadline.set()
+        await stream.idle()
+        assert outbox.texts[-1] == (late.id, late.ts)
+        assert outbox.checkpoint.read() == "previous"
+        release.set()
+        await wait_for(lambda: outbox.checkpoint.read() == "late")
+
+    assert bridge.sends == [(GROUP, item.text) for item in (first, faster, whole_first, whole_last)]
+    assert [record["outcome"] for record in outbox.audit()] == [
+        "sent", "sent", "sent", "stale", "late",
+    ]
+    assert [ack.ref for ack in outbox.acks] == [first.id, faster.id, whole_first.id]
+    assert not worker._frames
+    assert stream.closed == [0]
+
+
+async def test_reader_stops_taking_frames_at_twenty_waiting_ids(outbox, monkeypatch):
+    first = outbox.envelope("in-flight")
+    waiting = [outbox.envelope(f"waiting-{index}") for index in range(20)]
+    extra = outbox.envelope("after capacity")
+    entered, release = asyncio.Event(), asyncio.Event()
+    pulled = []
+
+    class CountingStream(ScriptedStream):
+        async def subscribe(self, since):
+            async with aclosing(super().subscribe(since)) as source:
+                async for item in source:
+                    pulled.append(item["id"])
+                    yield item
+
+    stream = CountingStream([
+        frame("first", first), entered,
+        *(frame(f"waiting-{n}", item) for n, item in enumerate(waiting)), frame("extra", extra),
+    ])
+    send = outbox.channel.send_relay
+
+    async def hold_first(text, **kwargs):
+        if text == first.text:
+            entered.set()
+            await release.wait()
+        return await send(text, **kwargs)
+
+    monkeypatch.setattr(outbox.channel, "send_relay", hold_first)
+    async with running(outbox.worker(stream)):
+        await wait_for(lambda: len(outbox.texts) == 21)
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert pulled == ["first", *(f"waiting-{n}" for n in range(20))]
+        assert outbox.audit() == outbox.sends() == []
+        release.set()
+        await wait_for(lambda: outbox.checkpoint.read() == "extra")
+
+    assert outbox.sends() == [item.text for item in (first, *waiting, extra)]
+    assert len(outbox.audit()) == 22
+
+
+async def test_cold_start_persists_replay_before_accepting_first_unfinished_frame(outbox):
+    empty = ScriptedStream([])
+    async with running(outbox.worker(empty)):
+        await empty.idle()
+        assert empty.calls == [None]
+        assert not outbox.checkpoint_path.exists()
+
+    first = outbox.envelope("first", part=(1, 2))
+    last = outbox.envelope("last", part=(2, 2), earlier=first)
+    cold = ScriptedStream([frame("first", first)])
+    async with running(outbox.worker(cold)):
+        await cold.idle()
+    assert cold.calls == [None]
+    assert outbox.sends() == outbox.audit() == []
+    assert outbox.checkpoint.read() == "all"
+
+    resumed = ScriptedStream([frame("first", first), frame("last", last)])
+    async with running(outbox.worker(resumed)):
+        await wait_for(lambda: outbox.checkpoint.read() == "last")
+    assert resumed.calls == ["all"]
+    assert outbox.sends() == [first.text, last.text]
+    assert [record["outcome"] for record in outbox.audit()] == ["sent"]
+    assert [ack.ref for ack in outbox.acks] == [first.id]
+
+
+@pytest.mark.parametrize("recovers", [True, False], ids=["recovers", "fails-for-60s"])
+async def test_unwritten_receipt_is_retried_before_another_id_sends(outbox, monkeypatch, recovers):
+    OffsetCheckpoint(outbox.checkpoint_path).write("previous")
+    first, later = outbox.envelope("first receipt canary"), outbox.envelope("held receipt canary")
+    stream = ScriptedStream([frame("first", first), frame("later", later)])
+    worker = outbox.worker(stream)
+    original = outbox.receipts.outbound
+    attempts = []
+    writable = False
+
+    def write(**fields):
+        if fields["envelope_id"] == first.id:
+            attempts.append(fields)
+            if not writable:
+                return False
+        return original(**fields)
+
+    monkeypatch.setattr(outbox.receipts, "outbound", write)
+    task = asyncio.create_task(worker.run())
+    try:
+        async with asyncio.timeout(3):
+            await stream.idle()
+            await wait_for(lambda: bool(attempts))
+            assert outbox.sends() == [first.text]
+            assert outbox.audit() == []
+            assert outbox.checkpoint.read() == "previous"
+            assert not task.done()
+            if recovers:
+                writable = True
+                outbox.clock.advance(1)
+                await wait_for(lambda: outbox.checkpoint.read() == "later")
+                assert not worker._frames
+                assert len(attempts) == 2 and attempts[0] == attempts[1]
+                assert [ack.ref for ack in outbox.acks] == [first.id, later.id]
+                assert [record["envelope_id"] for record in outbox.audit()] == [first.id, later.id]
+            else:
+                outbox.clock.advance(59)
+                await wait_for(lambda: len(attempts) >= 2)
+                assert not task.done()
+                assert outbox.sends() == [first.text]
+                outbox.clock.advance(1)
+                with pytest.raises(RuntimeError, match="outcome receipt") as failure:
+                    await task
+                assert type(failure.value).__name__ == "OutboundReceiptError"
+                assert first.id not in str(failure.value) and "previous" not in str(failure.value)
+                assert outbox.checkpoint.read() == "previous"
+                assert outbox.audit() == []
+                assert stream.closed == [0]
+            assert all(first.text not in repr(attempt) for attempt in attempts)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    if not recovers:
+        writable = True
+        replay = ScriptedStream([frame("first", first)])
+        async with running(outbox.worker(replay)):
+            await wait_for(lambda: outbox.checkpoint.read() == "first")
+        assert replay.calls == ["previous"]
+        assert outbox.sends() == [first.text]
+        assert outbox.audit()[0]["outcome"] in {"duplicate", "late"}
+
+
+async def test_production_logging_hides_rejected_subscribe_cursor(outbox, monkeypatch, caplog):
+    from henk import __main__ as entry
+
+    canary = "CURSOR_CANARY"
+    OffsetCheckpoint(outbox.checkpoint_path).write(canary)
+    requested = []
+    fallback = asyncio.Event()
+
+    class ParkedBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"event":"open"}\n'
+            fallback.set()
+            await asyncio.Future()
+
+    def transport(request):
+        requested.append(request.url.params["since"])
+        if len(requested) == 1:
+            return httpx.Response(400)
+        return httpx.Response(200, stream=ParkedBody())
+
+    client_class = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **options: client_class(transport=httpx.MockTransport(transport), **options),
+    )
+    live_worker = outbox.worker()
+
+    async def run_test(_config):
+        async with running(live_worker):
+            await fallback.wait()
+
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(entry.Config, "load", lambda _path: None)
+    monkeypatch.setattr(entry, "_amain", run_test)
+    # Run the real main() logger setup inside the existing asyncio test loop.
+    # Restore the levels using setLevel so the logging cache is cleared too.
+    set_level = logging.Logger.setLevel
+    levels = {}
+
+    def track_level(logger, level):
+        levels.setdefault(logger, logger.level)
+        set_level(logger, level)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(logging.Logger, "setLevel", track_level)
+            coroutines = []
+            patch.setattr(entry.asyncio, "run", coroutines.append)
+            entry.main()
+        await coroutines[0]
+    finally:
+        for logger, level in levels.items():
+            set_level(logger, level)
+
+    assert requested == [canary, "all"]
+    assert any("HTTP 400" in record.getMessage() for record in caplog.records)
+    assert all(canary not in repr(record.__dict__) for record in caplog.records)
+    assert all(
+        "since=" not in record.getMessage() or "since=[redacted]" in record.getMessage()
+        for record in caplog.records
+    )

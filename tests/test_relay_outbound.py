@@ -548,3 +548,106 @@ async def test_first_bridge_attempt_applies_send_deadline(rig, age_ms, lock_wait
             (GROUP, f"part {index}") for index in range(1, parts + 1)
         ]
         assert [ack.ref for ack in rig.acks] == [first.id]
+
+
+@pytest.mark.parametrize("interrupt", ["stop", "seen-write"])
+async def test_restart_after_two_delivered_parts_closes_the_reply_as_partial(
+    rig, monkeypatch, interrupt,
+):
+    from henk.relay.outbound import SeenStateError
+
+    first = rig.envelope("part-1-canary", part=(1, 4))
+    parts = [first, *(rig.envelope(f"part-{i}-canary", part=(i, 4), earlier=first)
+                      for i in range(2, 5))]
+    refs = {str(i): str(123456780 + i) for i in range(1, 5)}
+    for i, part in enumerate(parts, 1):
+        rig.channel.results[part.text] = SendOutcome.DELIVERED, refs[str(i)]
+    sending = rig.channel.send_relay
+    next_part = asyncio.Event()
+
+    async def hold_before_part_three(text, **kwargs):
+        if interrupt == "stop" and text == parts[2].text:
+            next_part.set()
+            await asyncio.Future()
+        return await sending(text, **kwargs)
+
+    monkeypatch.setattr(rig.channel, "send_relay", hold_before_part_three)
+    for i, part in enumerate(parts[:3], 1):
+        assert await rig.sender.accept(f"frame-{i}", part) == ()
+
+    if interrupt == "stop":
+        task = asyncio.create_task(rig.sender.accept("frame-4", parts[3]))
+        try:
+            async with asyncio.timeout(2):
+                await next_part.wait()
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    else:
+        from henk.relay import outbound
+
+        replace = outbound.os.replace
+        failed = False
+
+        def fail_once_after_part_two(source, destination):
+            nonlocal failed
+            if ("group", parts[1].text) in rig.events and not failed:
+                failed = True
+                raise OSError("simulated seen write failure")
+            replace(source, destination)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(outbound.os, "replace", fail_once_after_part_two)
+            with pytest.raises(SeenStateError):
+                await rig.sender.accept("frame-4", parts[3])
+        assert failed
+
+    assert rig.events == [("group", part.text) for part in parts[:2]]
+    rig.restart()
+    for i, part in enumerate(parts, 1):
+        result = await rig.sender.accept(f"frame-{i}", part)
+        assert_completion(result, (f"frame-{i}",), "late")
+    assert rig.events == [("group", part.text) for part in parts[:2]]
+    assert rig.requests == []
+    assert [record["outcome"] for record in rig.audit()] == ["late"] * 4
+    assert rig.seen()[first.id]["outcome"] == "partial"
+    assert rig.seen()[first.id]["sent_refs"] == {"1": refs["1"], "2": refs["2"]}
+    assert all(part.text not in rig.seen_path.read_text() for part in parts)
+
+
+async def test_stop_during_first_part_closes_the_rest_of_the_reply_on_replay(rig, monkeypatch):
+    first = rig.envelope("first delivered before stop", part=(1, 4))
+    parts = [first, *(rig.envelope(f"held part {i}", part=(i, 4), earlier=first)
+                      for i in range(2, 5))]
+    sending = rig.channel.send_relay
+    signal_accepted = asyncio.Event()
+
+    async def hold_before_returning(text, **kwargs):
+        result = await sending(text, **kwargs)
+        if not signal_accepted.is_set():
+            signal_accepted.set()
+            await asyncio.Future()
+        return result
+
+    monkeypatch.setattr(rig.channel, "send_relay", hold_before_returning)
+    for i, part in enumerate(parts[:3], 1):
+        assert await rig.sender.accept(f"frame-{i}", part) == ()
+    task = asyncio.create_task(rig.sender.accept("frame-4", parts[3]))
+    try:
+        async with asyncio.timeout(2):
+            await signal_accepted.wait()
+            assert rig.seen_path.exists()
+            assert rig.seen()[first.id]["outcome"] == "partial"
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    rig.restart()
+    for i, part in enumerate(parts, 1):
+        await rig.sender.accept(f"frame-{i}", part)
+
+    assert rig.events in ([("group", first.text)], [("group", first.text)] * 2)
+    assert rig.requests == []
+    assert rig.seen()[first.id]["outcome"] == "partial"
