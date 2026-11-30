@@ -12,14 +12,16 @@ import pytest
 from henk.app import Dispatcher, RelayQueue
 from henk.audit.logger import AuditLog
 from henk.channel.allowlist import AllowlistFilter
-from henk.channel.base import RelayMembershipChanged, SendOutcome
+from henk.channel.base import RelayMembershipChanged, RelayReaction, SendOutcome
 from henk.channel.signal import SignalBridgeError
 from henk.relay.envelope import OUTBOX, build_envelope
 from henk.relay.guard import RunawayGuard
 from henk.relay.inbound import InboundRelay
 from henk.relay.outbound import OutboundRelay
 from tests.conftest import FakeBridge
-from tests.test_relay_adapter import ACCOUNT, EXTRA_MEMBER, GROUP_ID, OWNER, group_text, relay_adapter
+from tests.test_relay_adapter import (
+    ACCOUNT, EXTRA_MEMBER, GROUP_ID, OWNER, group_reaction, group_text, relay_adapter,
+)
 
 KEY = bytes(32)
 LOST = "One message could not be passed to Pam and is lost. Send it again later."
@@ -844,6 +846,7 @@ async def test_reply_accepted_before_lost_bridge_response_is_retried_after_age_l
             assert rig.bridge.sends == [(GROUP_ID, "reply 1")]
             assert rig.outcomes("out") == []
             assert rig.published == []
+            assert not (rig.tmp_path / "seen.json").exists()
             rig.clock.now += delay
 
         monkeypatch.setattr(rig.bridge, "send", lose_first_response)
@@ -858,7 +861,7 @@ async def test_reply_accepted_before_lost_bridge_response_is_retried_after_age_l
         assert [(row["outcome"], row["parts_sent"]) for row in out] == [("sent", 1)]
 
 
-async def test_reply_expiring_in_membership_wait_after_a_bridge_try_closes_partial(rig, monkeypatch):
+async def test_reply_expiring_in_membership_wait_after_a_bridge_try_closes_failed(rig, monkeypatch):
     async with rig.configured():
         assert await rig.membership.startup()
         rig.clock.now = 299
@@ -874,13 +877,13 @@ async def test_reply_expiring_in_membership_wait_after_a_bridge_try_closes_parti
         (result,), _ = await rig.reply(age=240)
 
         assert (result.outcome, result.ack_published, result.receipt_written) == (
-            "partial", False, True,
+            "failed", False, True,
         )
         assert rig.group_attempts() == ["reply 1"]
         assert rig.bridge.sends == []
         assert rig.requests == []
         rows = [json.loads(line) for line in rig.audit_path.read_text().splitlines()]
-        assert [(row["outcome"], row["parts_sent"]) for row in rows] == [("partial", 0)]
+        assert [(row["outcome"], row["parts_sent"]) for row in rows] == [("failed", 0)]
 
 
 async def test_reply_still_expires_when_permission_blocks_its_first_bridge_call(rig, monkeypatch):
@@ -914,3 +917,149 @@ async def test_reply_still_expires_when_permission_blocks_its_first_bridge_call(
         assert rig.bridge.sends == []
         assert rig.requests == []
         assert rig.outcomes("out") == ["stale"]
+
+
+async def send_reply_after_membership_recovers(rig, monkeypatch, bridge_error):
+    assert await rig.membership.startup()
+    if bridge_error:
+        rig.bridge.send_faults.append(SignalBridgeError("local stub failure"))
+
+        async def backoff(delay):
+            rig.clock.now += delay
+            rig.membership.invalidate()
+
+        monkeypatch.setattr(rig.adapter, "_sleep", backoff)
+    else:
+        send_relay = rig.adapter.send_relay
+
+        async def block_first_callback(text, *, check_first_send):
+            def check():
+                check_first_send()
+                if rig.clock.now == 0:
+                    rig.membership.invalidate()
+
+            return await send_relay(text, check_first_send=check)
+
+        monkeypatch.setattr(rig.adapter, "send_relay", block_first_callback)
+
+    fresh_read = asyncio.get_running_loop().create_future()
+    rig.reader.script.append(fresh_read)
+    async with running(rig.reply(age=30)) as sending:
+        await until(lambda: len(rig.reader.calls) == 2 or sending.done())
+        assert not sending.done()
+        assert len(rig.reader.calls) == 2
+        assert rig.group_attempts() == (["reply 1"] if bridge_error else [])
+        assert rig.requests == []
+        assert rig.outcomes("out") == []
+        rig.clock.now = 60
+        fresh_read.set_result(ROSTER)
+        await until(sending.done)
+        (result,), ident = sending.result()
+    assert rig.group_attempts() == ["reply 1"] * (2 if bridge_error else 1)
+    assert rig.bridge.sends == [(GROUP_ID, "reply 1")]
+    return result, ident
+
+
+@pytest.mark.parametrize("bridge_error", [False, True], ids=["first-callback", "retry"])
+async def test_fresh_reply_resumes_after_membership_blocks_a_send(rig, monkeypatch, bridge_error):
+    async with rig.configured():
+        result, ident = await send_reply_after_membership_recovers(rig, monkeypatch, bridge_error)
+        assert (result.outcome, result.ack_published, result.receipt_written) == ("sent", True, True)
+        assert [(body["kind"], body["ref"]) for body in rig.published] == [("ack", ident)]
+        rows = [json.loads(line) for line in rig.audit_path.read_text().splitlines()]
+        assert [(row["outcome"], row["parts_sent"]) for row in rows] == [("sent", 1)]
+
+
+async def test_reply_becoming_stale_under_signal_lock_never_reaches_bridge(rig):
+    async with rig.configured():
+        assert await rig.membership.startup()
+        lock = rig.adapter._send_lock
+        async with running(rig.reply(age=239)) as sending:
+            async with lock:
+                await until(lambda: bool(lock._waiters))
+                rig.clock.now = 2
+            await until(sending.done)
+            (result,), _ = sending.result()
+        assert (result.outcome, result.ack_published, result.receipt_written) == ("stale", False, True)
+        assert rig.group_attempts() == []
+        assert rig.requests == []
+        assert rig.outcomes("out") == ["stale"]
+
+
+@pytest.mark.parametrize(("parts_sent", "outcome"), [(0, "failed"), (1, "partial")])
+async def test_multipart_reply_expiring_in_membership_wait_uses_confirmed_progress(
+    rig, monkeypatch, parts_sent, outcome,
+):
+    async with rig.configured():
+        assert await rig.membership.startup()
+        rig.bridge.send_faults.extend([None] * parts_sent + [SignalBridgeError("local stub failure")])
+
+        async def backoff(delay):
+            rig.clock.now += delay
+            rig.membership.invalidate()
+
+        monkeypatch.setattr(rig.adapter, "_sleep", backoff)
+        fresh_read = asyncio.get_running_loop().create_future()
+        rig.reader.script.append(fresh_read)
+        pending, ident = await rig.reply(part=(1, 2), age=230)
+        assert pending == ()
+        async with running(rig.reply(part=(2, 2), ident=ident, age=230)) as sending:
+            await until(lambda: len(rig.reader.calls) == 2 or sending.done())
+            assert not sending.done()
+            assert len(rig.reader.calls) == 2
+            assert rig.group_attempts() == ["reply 1", "reply 2"][:parts_sent + 1]
+            assert rig.bridge.sends == [(GROUP_ID, "reply 1")][:parts_sent]
+            assert rig.outcomes("out") == []
+            rig.clock.now = 11
+            await until(sending.done)
+            (result,), _ = sending.result()
+        assert (result.outcome, result.ack_published, result.receipt_written) == (outcome, False, True)
+        assert rig.group_attempts() == ["reply 1", "reply 2"][:parts_sent + 1]
+        assert rig.requests == []
+        rows = [json.loads(line) for line in rig.audit_path.read_text().splitlines()]
+        assert [(row["outcome"], row["parts_sent"], row["parts_total"]) for row in rows] == [
+            (outcome, parts_sent, 2),
+        ]
+
+
+@pytest.mark.parametrize("bridge_error", [False, True], ids=["first-callback", "retry"])
+async def test_reaction_window_uses_first_bridge_attempt_after_membership_block(
+    rig, monkeypatch, bridge_error,
+):
+    async with rig.configured():
+        result, ident = await send_reply_after_membership_recovers(rig, monkeypatch, bridge_error)
+        assert result.outcome == "sent"
+        monkeypatch.setattr(rig.inbound, "lookup_reaction", rig.outbound.lookup_reaction, raising=False)
+        admit = Mock(wraps=rig.dispatcher.admit_relay)
+        monkeypatch.setattr(rig.dispatcher, "admit_relay", admit)
+
+        async def react():
+            raw = group_reaction()
+            raw["envelope"]["timestamp"] = int(rig.clock.time() * 1000)
+            raw["envelope"]["dataMessage"]["reaction"]["targetSentTimestamp"] = (
+                rig.bridge.requests[0]["returned"]
+            )
+            item = rig.adapter._convert(raw)
+            assert isinstance(item, RelayReaction)
+            await rig.dispatcher.on_inbound(item)
+            return item
+
+        first_attempt = 0 if bridge_error else 60
+        rig.clock.now = first_attempt + 72 * 3600 - 1
+        item = await react()
+        queued = rig.queue.get_nowait()
+        rig.queue.task_done()
+        assert (queued.reaction, queued.ref) == (item, ident)
+        admit.assert_called_once()
+        admit.reset_mock()
+
+        rig.clock.now = first_attempt + 72 * 3600 + 1
+        await react()
+        admit.assert_not_called()
+        assert rig.queue.empty()
+        assert rig.outcomes("in") == rig.outcomes("notice") == []
+        assert rig.bridge.receipts == []
+        assert rig.bridge.sends == [(GROUP_ID, "reply 1")]
+        seen = json.loads((rig.tmp_path / "seen.json").read_text())[ident]
+        stamp = seen.get("sent_at", {}).get("1", seen["closed_at"])
+        assert stamp == rig.clock.time() - 72 * 3600 - 1

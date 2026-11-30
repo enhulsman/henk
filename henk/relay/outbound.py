@@ -131,6 +131,11 @@ class _Batch:
     outcome: _ClosedOutcome | None = None
 
 
+@dataclass(slots=True)
+class _PartAttempts:
+    first_at: float | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class _Replay:
     frame: _Frame = field(repr=False)
@@ -396,12 +401,14 @@ class OutboundRelay:
 
         parts_sent = 0
         sent_parts: dict[str, tuple[str, float]] = {}
-        adapter_partial = False
+        incomplete_outcome: _ClosedOutcome = "partial" if len(batch.parts) < batch.total else "failed"
         for index, part in sorted(batch.parts.items()):
+            attempts = _PartAttempts()
             while True:
                 if membership is not None:
                     withheld = await self._wait_for_membership(
                         membership, batch.pause_count, oldest_ts, started=started,
+                        started_expiry=incomplete_outcome,
                     )
                     if withheld is not None:
                         return await self._close(ident, batch, withheld, parts_sent, sent_parts)
@@ -409,7 +416,7 @@ class OutboundRelay:
                     return await self._close(ident, batch, "paused", parts_sent, sent_parts)
                 try:
                     delivery = await self._send_part(
-                        ident, part.text, str(index), sent_parts, check_first_send,
+                        ident, part.text, str(index), sent_parts, check_first_send, attempts,
                     )
                 except _StaleBeforeSend:
                     return await self._close(ident, batch, "stale", 0, {})
@@ -429,31 +436,30 @@ class OutboundRelay:
             if delivery is SendOutcome.DELIVERED:
                 self._guard.record_sent()
                 parts_sent += 1
-            elif delivery is SendOutcome.PARTIAL:
-                adapter_partial = True
-            if len(batch.parts) > 1 and delivery in (SendOutcome.DELIVERED, SendOutcome.PARTIAL):
-                # Preserve accumulated references before attempting another part.
-                self._record_seen(ident, "partial", sent_parts, retry_on_error=True)
-        if parts_sent == batch.total:
-            outcome: _ClosedOutcome = "sent"
-        elif parts_sent or adapter_partial or len(batch.parts) < batch.total:
-            outcome = "partial"
-        else:
-            outcome = "failed"
+            if delivery in (SendOutcome.DELIVERED, SendOutcome.PARTIAL):
+                incomplete_outcome = "partial"
+                if len(batch.parts) > 1:
+                    # Preserve accumulated references before attempting another part.
+                    self._record_seen(ident, "partial", sent_parts, retry_on_error=True)
+        outcome = "sent" if parts_sent == batch.total else incomplete_outcome
         return await self._close(ident, batch, outcome, parts_sent, sent_parts)
 
     async def _send_part(
         self, ident: str, text: str, index: str, sent_parts: dict[str, tuple[str, float]],
-        check_first_send: Callable[[bool], None],
+        check_first_send: Callable[[bool], None], attempts: _PartAttempts,
     ) -> SendOutcome:
-        sent_at: float | None = None
+        callback_at: float | None = None
 
         def check_send() -> None:
-            nonlocal sent_at
-            check_first_send(sent_at is not None)
-            # Use the first attempt. A retry can follow an accepted send whose response was lost.
-            if sent_at is None:
-                sent_at = self._wall_clock()
+            nonlocal callback_at
+            retrying = callback_at is not None
+            # Only a retry proves the earlier callback led to a bridge call
+            # if the adapter then raises RelaySendBlocked.
+            if retrying and attempts.first_at is None:
+                attempts.first_at = callback_at
+            check_first_send(retrying)
+            if not retrying:
+                callback_at = self._wall_clock()
 
         self._send_in_flight = True
         try:
@@ -462,8 +468,9 @@ class OutboundRelay:
                 text, check_first_send=check_send,
             )
             if reference is not None:
+                sent_at = attempts.first_at
                 if sent_at is None:
-                    sent_at = started_at
+                    sent_at = callback_at if callback_at is not None else started_at
                 self._reaction_refs[reference] = ident, sent_at
                 sent_parts[index] = reference, sent_at
             return delivery
@@ -473,11 +480,12 @@ class OutboundRelay:
 
     async def _wait_for_membership(
         self, membership: RelayMembership, pause_count: int, oldest_ts: int, *, started: bool,
+        started_expiry: _ClosedOutcome,
     ) -> _ClosedOutcome | None:
         # An envelope is stale once its age exceeds 240 s. Allow the boundary
         # millisecond, as on the immediate send path.
         deadline = (oldest_ts + _MAX_SEND_AGE_MS + 1) / 1000
-        expired = "partial" if started else "stale"
+        expired = started_expiry if started else "stale"
         backoff = 1.0
         while True:
             if self._paused_since(pause_count):
