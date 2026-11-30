@@ -8,6 +8,7 @@ import logging
 import os
 import time
 from contextlib import aclosing, asynccontextmanager
+from pathlib import Path
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -89,6 +90,9 @@ class LocalSignal(FakeBridge):
 class Rig:
     def __init__(self, tmp_path, monkeypatch):
         self.root = tmp_path
+        self.outbox_offset = tmp_path / "pam-outbox-offset"
+        self.outbox_clock = int(time.time()) + 0.125
+        self.offset_at_subscribe = None
         self.bridge = LocalSignal()
         self.requests = []
         self.subscriptions = []
@@ -114,6 +118,14 @@ class Rig:
         monkeypatch.setattr(runtime, "NtfyEventStream", self.stream)
         monkeypatch.setattr(outbound, "NtfyEventStream", self.stream)
         monkeypatch.setenv(KEY_ENV, KEY_HEX)
+
+        subscriber_init = OutboxSubscriber.__init__
+
+        def init_subscriber(subscriber, *args, **kwargs):
+            kwargs.setdefault("clock", lambda: self.outbox_clock)
+            subscriber_init(subscriber, *args, **kwargs)
+
+        monkeypatch.setattr(OutboxSubscriber, "__init__", init_subscriber)
 
         async def read(adapter, *args, **kwargs):
             if self.production_reader:
@@ -153,6 +165,8 @@ class Rig:
 
         class Stream:
             async def subscribe(self, since):
+                if topic == "pam-outbox" and rig.outbox_offset.exists():
+                    rig.offset_at_subscribe = rig.outbox_offset.read_text()
                 rig.subscriptions.append((base_url, topic, token, since))
                 try:
                     if topic == "pam-outbox" and rig.outage:
@@ -163,6 +177,11 @@ class Rig:
                     rig.closed_streams.append(topic)
 
         return Stream()
+
+    def first_outbox_position(self):
+        expected = str(int(self.outbox_clock))
+        assert self.offset_at_subscribe == expected
+        return expected
 
     async def post(self, request):
         self.requests.append(request)
@@ -552,7 +571,7 @@ async def test_success_activates_one_pipeline_with_restored_refs_and_shared_pres
                 subscriber._sender._guard._window_seconds) == (3, 19 * 60)
         assert inbound._timeout == subscriber._sender._timeout == 3.5
         assert subscriber._stream._liveness_deadline == 135
-    assert rig.subscriptions == [(BASE, "pam-outbox", TOKEN, None)]
+    assert rig.subscriptions == [(BASE, "pam-outbox", TOKEN, rig.first_outbox_position())]
     assert all(str(req.url) == BASE + "/pam-inbox" for req in rig.requests)
     assert all(req.headers["authorization"] == f"Bearer {TOKEN}" for req in rig.requests)
     assert rig.closed_streams == ["pam-outbox"]
@@ -708,3 +727,272 @@ async def test_shutdown_closes_live_intake_then_drains_even_without_inbound_run(
     assert rig.app._dispatcher.relay_queue.empty()
     await asyncio.wait_for(rig.app._dispatcher.relay_queue.join(), 1)
     assert [row["outcome"] for row in rig.relay_records()] == ["lost", "sent"]
+
+
+class ReplayBroker:
+    def __init__(self, rig, monkeypatch):
+        self.rig = rig
+        self.cache = []
+        self.connecting = asyncio.Event()
+        self.release_connect = asyncio.Event()
+        self.connected = False
+        self.requested_frames = []
+        self.offsets_at_post = []
+        self.live = asyncio.Queue()
+        monkeypatch.setattr(runtime, "NtfyEventStream", lambda *args, **kwargs: self)
+        rig.client._transport.handler = self.post
+
+    async def post(self, request):
+        if request.url.path == "/pam-inbox":
+            path = self.rig.outbox_offset
+            self.offsets_at_post.append(path.read_text() if path.exists() else None)
+        return await self.rig.post(request)
+
+    def publish(self, ident, published_at, *, kind="text", text="", ref=""):
+        body = serialize_envelope(build_envelope(
+            "pam-outbox", KEY, kind=kind, ts=int(published_at * 1000), text=text, ref=ref,
+        ))
+        frame = {"id": ident, "event": "message", "topic": "pam-outbox", "message": body}
+        self.cache.append((published_at, frame))
+        if self.connected:
+            self.live.put_nowait(frame)
+
+    async def subscribe(self, since):
+        self.rig.subscriptions.append((BASE, "pam-outbox", TOKEN, since))
+        self.connecting.set()
+        await self.release_connect.wait()
+        self.connected = True
+        replay = []
+        if since is not None:
+            if since.isdecimal():
+                replay = [frame for published_at, frame in self.cache
+                          if published_at >= int(since)]
+            else:
+                index = next(i for i, (_, frame) in enumerate(self.cache) if frame["id"] == since)
+                replay = [frame for _, frame in self.cache[index:]]
+        for frame in replay:
+            self.requested_frames.append(frame["id"])
+            yield frame
+        while True:
+            yield await self.live.get()
+
+
+async def test_first_start_replays_ack_and_reply_published_before_connect(rig, monkeypatch):
+    broker = ReplayBroker(rig, monkeypatch)
+    rig.build([_relay()])
+    async with rig.running():
+        await asyncio.wait_for(broker.connecting.wait(), 4)
+        timestamp = int(rig.outbox_clock * 1000)
+        rig.feed(signal("for Pam before connect", group=GROUP_ID, timestamp=timestamp))
+        await eventually(lambda: len(rig.inbox()) == 1)
+        presence, () = rig.worker(RelayPresence)
+        await eventually(lambda: presence.held_count == 1)
+        now = presence._clock()
+        presence._advance(now + presence._ack_timeout)
+        assert presence.in_period
+
+        assert not broker.connected
+        broker.publish("pam-ack", rig.outbox_clock, kind="ack", ref=rig.inbox()[0].id)
+        broker.publish("pam-reply", rig.outbox_clock, text="reply before connect")
+        broker.release_connect.set()
+
+        await eventually(lambda: rig.bridge.receipts == [(OWNER, timestamp)])
+        await eventually(lambda: len(rig.inbox()) == 2)
+        assert rig.inbox()[1].kind == "ack"
+        assert broker.requested_frames == ["pam-ack", "pam-reply"]
+        assert presence.held_count == presence.unanswered == 0
+        presence._advance(now + presence._silence_seconds + 1)
+        assert not presence.in_period
+        assert rig.bridge.sends == [(GROUP_ID, "reply before connect")]
+
+
+async def test_first_start_position_is_on_disk_before_first_inbox_post(rig, monkeypatch):
+    broker = ReplayBroker(rig, monkeypatch)
+    assert not rig.outbox_offset.exists()
+    rig.build([_relay()])
+    async with rig.running():
+        await asyncio.wait_for(broker.connecting.wait(), 4)
+        rig.feed(signal("for Pam", group=GROUP_ID, timestamp=int(rig.outbox_clock * 1000)))
+        await eventually(lambda: len(rig.inbox()) == 1)
+        expected = str(int(rig.outbox_clock))
+        assert broker.offsets_at_post == [expected]
+        assert rig.outbox_offset.read_text() == expected
+        assert rig.subscriptions == [(BASE, "pam-outbox", TOKEN, expected)]
+
+
+async def test_relay_resumes_existing_position_without_requesting_older_frames(rig, monkeypatch):
+    broker = ReplayBroker(rig, monkeypatch)
+    position = str(int(rig.outbox_clock) - 1)
+    rig.outbox_offset.write_text(position)
+    broker.publish("older", int(position) - 1, text="before saved position")
+    broker.publish("retained", int(position), text="at saved position")
+    rig.build([_relay()])
+    async with rig.running():
+        await asyncio.wait_for(broker.connecting.wait(), 4)
+        rig.feed(signal("for Pam", group=GROUP_ID, timestamp=int(rig.outbox_clock * 1000)))
+        await eventually(lambda: len(rig.inbox()) == 1)
+        assert rig.outbox_offset.read_text() == position
+        assert broker.offsets_at_post == [position]
+        assert rig.subscriptions == [(BASE, "pam-outbox", TOKEN, position)]
+        broker.release_connect.set()
+        await eventually(lambda: len(rig.inbox()) == 2)
+        assert broker.requested_frames == ["retained"]
+        assert rig.bridge.sends == [(GROUP_ID, "at saved position")]
+
+
+async def test_unwritable_outbox_checkpoint_keeps_relay_off_and_dm_working(
+    rig, monkeypatch, caplog,
+):
+    write = Path.write_text
+
+    def deny_checkpoint(path, *args, **kwargs):
+        if path.parent == rig.root and path.name in ("pam-outbox-offset", "pam-outbox-offset.tmp"):
+            raise PermissionError("local checkpoint write denied")
+        return write(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", deny_checkpoint)
+    rig.build([_relay()])
+    async with rig.running():
+        await eventually(lambda: rig.subscriptions or "OutboxCheckpointError" in caplog.text)
+        rig.feed(signal("for Pam", group=GROUP_ID), signal("direct", timestamp=1700000000002))
+        await eventually(lambda: (OWNER, "direct answer") in rig.bridge.sends)
+        assert not any(isinstance(item, RelayMessage) for item in rig.dispatch)
+        assert rig.app._adapter._relay is None
+        assert rig.app._dispatcher._relay is None
+        assert rig.subscriptions == rig.inbox() == []
+        assert "Pam relay stopped (OutboxCheckpointError)" in caplog.text
+        assert not rig.outbox_offset.exists()
+
+
+async def test_outbox_recovers_after_1100_failed_connections(rig, monkeypatch):
+    delays = []
+    workers = []
+    release_broker = asyncio.Event()
+    init = OutboxSubscriber.__init__
+    supervise = runtime._supervise_relay
+
+    async def record_sleep(delay):
+        delays.append(delay)
+
+    def init_with_sleep(subscriber, *args, **kwargs):
+        init(subscriber, *args, sleep=record_sleep, **kwargs)
+
+    async def track_worker(run, **kwargs):
+        workers.append(asyncio.current_task())
+        await supervise(run, **kwargs)
+
+    class RecoveringBroker:
+        async def subscribe(self, since):
+            rig.subscriptions.append((BASE, "pam-outbox", TOKEN, since))
+            if len(rig.subscriptions) <= 1100:
+                raise EventStreamError("local broker offline")
+            await release_broker.wait()
+            while True:
+                yield await rig.streams["pam-outbox"].get()
+
+    monkeypatch.setattr(OutboxSubscriber, "__init__", init_with_sleep)
+    monkeypatch.setattr(runtime, "_supervise_relay", track_worker)
+    monkeypatch.setattr(runtime, "NtfyEventStream", lambda *args, **kwargs: RecoveringBroker())
+    rig.build([_relay()])
+    async with rig.running():
+        await eventually(lambda: len(rig.subscriptions) == 1101 or any(t.done() for t in workers))
+        assert delays == [1.0, 2.0, 4.0, 8.0, 16.0] + [30.0] * 1095
+        assert rig.subscriptions == [
+            (BASE, "pam-outbox", TOKEN, str(int(rig.outbox_clock))),
+        ] * 1101
+        timestamp = int(rig.outbox_clock * 1000)
+        rig.feed(signal("for Pam after outage", group=GROUP_ID, timestamp=timestamp))
+        await eventually(lambda: len(rig.inbox()) == 1)
+        rig.outbox(kind="ack", ref=rig.inbox()[0].id)
+        rig.outbox(text="reply after outage")
+        release_broker.set()
+
+        await eventually(lambda: len(rig.inbox()) == 2)
+        assert rig.inbox()[1].kind == "ack"
+        assert rig.bridge.receipts == [(OWNER, timestamp)]
+        assert rig.bridge.sends == [(GROUP_ID, "reply after outage")]
+        assert len(workers) == 4 and all(not task.done() for task in workers)
+
+
+@pytest.mark.parametrize("cancel_during_delay", [False, True], ids=["restart", "cancel"])
+async def test_outbox_unexpected_failure_is_retried_with_redacted_logs(
+    rig, monkeypatch, caplog, cancel_during_delay,
+):
+    class UnexpectedOutboxError(Exception):
+        pass
+
+    fail = asyncio.Event()
+    release_delay = asyncio.Event()
+    delay_started = asyncio.Event()
+    delay_cancelled = asyncio.Event()
+    attempts = []
+    delays = []
+    subscriber_task = None
+    run = OutboxSubscriber.run
+    sleep = asyncio.sleep
+
+    async def track_subscriber(subscriber):
+        nonlocal subscriber_task
+        subscriber_task = asyncio.current_task()
+        attempts.append(subscriber_task)
+        await run(subscriber)
+
+    async def hold_retry(delay):
+        if asyncio.current_task() is not subscriber_task:
+            await sleep(delay)
+            return
+        delays.append(delay)
+        delay_started.set()
+        try:
+            await release_delay.wait()
+        except asyncio.CancelledError:
+            delay_cancelled.set()
+            raise
+
+    class ReplayAfterFailure:
+        async def subscribe(self, since):
+            rig.subscriptions.append((BASE, "pam-outbox", TOKEN, since))
+            if len(rig.subscriptions) == 1:
+                self.frame = await rig.streams["pam-outbox"].get()
+                yield self.frame
+                await fail.wait()
+                raise UnexpectedOutboxError(PRIVATE_ERROR)
+            yield self.frame
+            while True:
+                yield await rig.streams["pam-outbox"].get()
+
+    broker = ReplayAfterFailure()
+    monkeypatch.setattr(runtime, "NtfyEventStream", lambda *args, **kwargs: broker)
+    monkeypatch.setattr(OutboxSubscriber, "run", track_subscriber)
+    monkeypatch.setattr(asyncio, "sleep", hold_retry)
+    rig.build([_relay()])
+    async with rig.running():
+        await rig.ready()
+        rig.outbox(text="first reply")
+        await eventually(lambda: hasattr(broker, "frame") and
+                         rig.outbox_offset.read_text() == broker.frame["id"])
+        fail.set()
+        await eventually(lambda: delay_started.is_set() or subscriber_task.done())
+        assert delays == [1.0]
+        [failure] = [record for record in caplog.records
+                     if "UnexpectedOutboxError" in record.getMessage()]
+        assert failure.getMessage() == "Pam relay worker failed (UnexpectedOutboxError)"
+        assert failure.exc_info is None and PRIVATE_ERROR not in caplog.text
+        rig.feed(signal("direct during retry"))
+        await eventually(lambda: (OWNER, "direct answer") in rig.bridge.sends)
+        assert len(attempts) == 1
+
+        if not cancel_during_delay:
+            rig.outbox(text="next reply")
+            release_delay.set()
+            await eventually(lambda: len(rig.inbox()) == 3)  # first, replay, next
+            assert [text for recipient, text in rig.bridge.sends if recipient == GROUP_ID] == [
+                "first reply", "next reply",
+            ]
+            assert rig.subscriptions == [
+                (BASE, "pam-outbox", TOKEN, str(int(rig.outbox_clock))),
+                (BASE, "pam-outbox", TOKEN, broker.frame["id"]),
+            ]
+
+    assert len(attempts) == (1 if cancel_during_delay else 2)
+    assert delay_cancelled.is_set() == cancel_during_delay

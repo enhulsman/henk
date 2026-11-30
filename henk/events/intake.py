@@ -408,7 +408,16 @@ class ResumableEventStream:
         every healthy clean end. ``reason`` is also where the trip's stable
         identifier rides, so it must be passed through verbatim.
         """
-        delay = min(self._backoff_base * (2**self._penalty), self._max_backoff)
+        base = self._backoff_base
+        cap = self._max_backoff
+        # Scaling beyond the cap's binary exponent can only exceed the cap.
+        max_scale = math.frexp(cap)[1] - math.frexp(base)[1]
+        if base == 0:
+            delay = min(base, cap)
+        elif self._penalty > max_scale:
+            delay = cap
+        else:
+            delay = min(math.ldexp(base, self._penalty), cap)
         self._penalty += 1
         logger.log(
             level,

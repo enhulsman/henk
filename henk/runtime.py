@@ -66,13 +66,7 @@ from henk.relay.envelope import OUTBOX, EnvelopeReceiver
 from henk.relay.guard import RunawayGuard
 from henk.relay.inbound import InboundRelay
 from henk.relay.membership import RelayMembership
-from henk.relay.outbound import (
-    OutboundReceiptError,
-    OutboundRelay,
-    OutboxCheckpointError,
-    OutboxSubscriber,
-    SeenStateError,
-)
+from henk.relay.outbound import OutboundRelay, OutboxSubscriber
 from henk.relay.presence import RelayPresence
 from henk.reminders.note import DeliveredReminderNote
 from henk.reminders.scheduler import ReminderScheduler
@@ -520,15 +514,27 @@ class _PamRelay:
             timeout=timeout, membership=membership,
         )
         liveness_deadline = config.events.liveness_deadline_seconds
+        offset_path = state_dir / "pam-outbox-offset"
+        checkpoint = OffsetCheckpoint(offset_path)
+
+        def seed_checkpoint(position: str) -> bool:
+            # A blank or unreadable checkpoint must not be replaced at startup.
+            try:
+                offset_path.lstat()
+            except FileNotFoundError:
+                return checkpoint.write(position)
+            return False
+
         subscriber = OutboxSubscriber(
             outbound, EnvelopeReceiver(key, self._alert),
-            OffsetCheckpoint(state_dir / "pam-outbox-offset"),
+            checkpoint,
             base_url=base_url, token=token,
             stream=NtfyEventStream(
                 base_url, OUTBOX, token=token,
                 read_timeout=liveness_deadline * _READ_TIMEOUT_MULTIPLE,
             ),
             on_ack=presence.on_ack, on_text=presence.on_text,
+            seed_checkpoint=seed_checkpoint,
             liveness_deadline=liveness_deadline,
         )
         inbound = InboundRelay(
@@ -543,10 +549,7 @@ class _PamRelay:
         queue = dispatcher.relay_queue
         workers = (
             asyncio.create_task(_supervise_relay(partial(inbound.run, queue))),
-            asyncio.create_task(_supervise_relay(
-                subscriber.run,
-                retry_on=(SeenStateError, OutboxCheckpointError, OutboundReceiptError),
-            )),
+            asyncio.create_task(_supervise_relay(subscriber.run)),
             asyncio.create_task(_supervise_relay(presence.run)),
         )
         member_worker = asyncio.create_task(_supervise_relay(membership.run))

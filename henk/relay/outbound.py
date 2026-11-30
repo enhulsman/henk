@@ -667,6 +667,7 @@ class OutboxSubscriber:
         stream: EventStream | None = None,
         on_ack: Callable[[str, int], Awaitable[None]] | None = None,
         on_text: Callable[[str, int], Awaitable[None]] | None = None,
+        seed_checkpoint: Callable[[str], bool] | None = None,
         clock: Callable[[], float] = time,
         mono_clock: Callable[[], float] = monotonic,
         timeout_ctx: Callable[[float], AbstractAsyncContextManager[Any]] = asyncio.timeout,
@@ -682,6 +683,10 @@ class OutboxSubscriber:
         self._mono_clock = mono_clock
         self._timeout_ctx = timeout_ctx
         initial_offset = checkpoint.read()
+        if initial_offset is None and seed_checkpoint is not None:
+            initial_offset = str(int(clock()))
+            if not seed_checkpoint(initial_offset):
+                raise OutboxCheckpointError("could not establish Pam relay outbox checkpoint")
         self._has_resume_point = initial_offset is not None
         if stream is None:
             stream = NtfyEventStream(base_url, OUTBOX, token=token)

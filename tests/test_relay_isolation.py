@@ -109,6 +109,7 @@ class LocalRelay:
 
         self.root = tmp_path / "audit"
         self.root.mkdir()
+        self.outbox_clock = time.time()
         self.requests = []
         self.ws_urls = []
         self.ws_ready = asyncio.Queue()
@@ -155,6 +156,14 @@ class LocalRelay:
             return client_class(*args, transport=httpx.MockTransport(self.handle_http), **kwargs)
 
         monkeypatch.setattr(httpx, "AsyncClient", local_client)
+
+        subscriber_init = runtime.OutboxSubscriber.__init__
+
+        def init_subscriber(subscriber, *args, **kwargs):
+            kwargs.setdefault("clock", lambda: self.outbox_clock)
+            subscriber_init(subscriber, *args, **kwargs)
+
+        monkeypatch.setattr(runtime.OutboxSubscriber, "__init__", init_subscriber)
 
         async def read_members(adapter, settings=None):
             return frozenset({OWNER, ACCOUNT})
@@ -404,7 +413,8 @@ async def test_outbox_discard_never_attempts_audit(relay_local, caplog, cause):
         await rig.checkpointed(ntfy_id)
         assert f"Pam relay discard ({cause})" in caplog.messages
         assert [(request.method, str(request.url)) for request in rig.requests] == [
-            ("GET", f"{BROKER}/pam-outbox/json"), ("POST", f"{BROKER}/{NOTIFY}"),
+            ("GET", f"{BROKER}/pam-outbox/json?since={int(rig.outbox_clock)}"),
+            ("POST", f"{BROKER}/{NOTIFY}"),
         ]
         [alert] = rig.at(f"/{NOTIFY}")
         assert alert.content.decode() == DISCARD_ALERTS[cause]
@@ -581,3 +591,65 @@ def test_entrypoint_pins_transport_loggers_under_debug(relay_local):
 
     # The runtime has never been scheduled, but still owns a real client.
     asyncio.run(relay_local.client.aclose())
+
+
+def assert_sqlite_reference_absent(root, reference):
+    import sqlite3
+    from contextlib import closing
+
+    def identifier(name):
+        return '"' + name.replace('"', '""') + '"'
+
+    expected_integer = int(reference)
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        with path.open("rb") as source:
+            if source.read(16) != b"SQLite format 3\x00":
+                continue
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            for table, in db.execute("SELECT name FROM sqlite_schema WHERE type = 'table'"):
+                columns = [name for name, in db.execute(
+                    "SELECT name FROM pragma_table_xinfo(?)", (table,),
+                )]
+                projection = ", ".join(identifier(column) for column in columns)
+                for row in db.execute(f"SELECT {projection} FROM {identifier(table)}"):
+                    for column, value in zip(columns, row, strict=True):
+                        location = f"SQLite {path.name}:{table}.{column}"
+                        if type(value) is int:
+                            assert value != expected_integer, location
+                        assert_absent(value, (reference,), location)
+
+
+async def test_relay_sent_reference_absent_from_logical_sqlite_values(relay_local):
+    rig = relay_local
+    rig.build()
+    async with rig.running():
+        _, ntfy_id = rig.outbox(OUTBOUND)
+        await rig.checkpointed(ntfy_id)
+        assert_sent(rig, GROUP_ID, OUTBOUND)
+        rig.feed(signal("", group=GROUP_ID, timestamp=now_ms(), reaction_to=int(SENT_REF)))
+        await eventually(lambda: any(item.kind == "reaction" for item in rig.inbox()))
+        rig.feed(signal(DIRECT))
+        await eventually(lambda: rig.turns)
+        await asyncio.wait_for(rig.core._queue.join(), 4)
+    assert_sqlite_reference_absent(rig.root, SENT_REF)
+
+
+@pytest.mark.parametrize("column_type", ["INTEGER", "TEXT"])
+def test_logical_sqlite_scan_detects_sent_reference(tmp_path, column_type):
+    import sqlite3
+    from contextlib import closing
+
+    nested = tmp_path / "subdir"
+    nested.mkdir()
+    path = nested / "scratch"
+    value = int(SENT_REF) if column_type == "INTEGER" else SENT_REF
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute('CREATE TABLE clean (value INTEGER)')
+        db.execute(f'CREATE TABLE "sample data" (other TEXT, "sent value" {column_type})')
+        db.execute('INSERT INTO "sample data" VALUES (?, ?)', ("ordinary", value))
+    if column_type == "INTEGER":
+        assert_absent(path.read_bytes(), (SENT_REF,), "raw database bytes")
+    with pytest.raises(AssertionError, match=r"SQLite scratch:sample data.sent value"):
+        assert_sqlite_reference_absent(tmp_path, SENT_REF)

@@ -917,3 +917,26 @@ async def test_non_object_frame_logs_without_body_and_resumes_from_same_cursor(t
         "event stream failed (ntfy frame was not an object); reconnecting from since=previous in 1.0s",
     ]
     assert canary not in repr(caplog.records[0].__dict__)
+
+
+async def test_stream_backoff_keeps_exact_delays_and_saturates_without_overflow():
+    from henk.events.intake import ResumableEventStream
+
+    for base, cap, delays in (
+        (1.0, 30.0, [1.0, 2.0, 4.0, 8.0, 16.0] + [30.0] * 8),
+        (0.75, 12.5, [0.75, 1.5, 3.0, 6.0, 12.0] + [12.5] * 8),
+    ):
+        actual = []
+        stream = ResumableEventStream(
+            FakeStream([[]]), sleep=_recording_sleep(actual), backoff_base=base, max_backoff=cap,
+        )
+        for penalty in range(13):
+            assert stream._penalty == penalty
+            await stream._backoff("test disconnect")
+        assert actual == delays
+
+        for penalty in (1023, 1024, 5000, 10**6):
+            stream._penalty = penalty
+            await stream._backoff("test prolonged outage")
+            assert stream._penalty == penalty + 1
+        assert actual[13:] == [cap] * 4
