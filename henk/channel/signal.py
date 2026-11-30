@@ -162,6 +162,7 @@ class SignalAdapter:
         self._account = account
         self._owner = owner
         self._relay = relay
+        self._relay_probe: tuple[RelayConfig, RelayMembership] | None = None
         self._relay_membership: RelayMembership | None = None
         self._safe_length = safe_length
         self._backoff_base = backoff_base
@@ -217,7 +218,8 @@ class SignalAdapter:
                 )
                 attempt += 1
                 # A websocket close reason can echo a relay frame or its group.
-                detail = "bridge error" if self._relay is not None else exc
+                relay_configured = self._relay is not None or self._relay_probe is not None
+                detail = "bridge error" if relay_configured else exc
                 logger.warning(
                     "signal bridge receive failed (%s); backing off %.1fs", detail, delay
                 )
@@ -254,6 +256,10 @@ class SignalAdapter:
         """
         return None
 
+    def prepare_relay(self, relay: RelayConfig, membership: RelayMembership) -> None:
+        """Watch for roster updates before starting the startup read."""
+        self._relay_probe = (relay, membership)
+
     def attach_relay_membership(self, membership: RelayMembership) -> None:
         """Bind the membership shared by the relay workers before starting them."""
         self._relay_membership = membership
@@ -264,6 +270,7 @@ class SignalAdapter:
             raise ValueError("Pam relay startup check did not pass")
         self.attach_relay_membership(membership)
         self._relay = relay
+        self._relay_probe = None
 
     async def send_relay(
         self, text: str, *, check_first_send: Callable[[], None] | None = None,
@@ -509,11 +516,13 @@ class SignalAdapter:
         conversion. A malformed item must leave the receive loop running.
         """
         env = envelope.get("envelope", envelope)
-        if self._relay is None or not isinstance(env, dict):
+        probe = self._relay_probe
+        relay = self._relay if probe is None else probe[0]
+        if relay is None or not isinstance(env, dict):
             return self._convert_inbound(env)
 
         try:
-            group_id = self._relay.group_id
+            group_id = relay.group_id
             data = env.get("dataMessage")
             edit = env.get("editMessage")
             edited_data = edit.get("dataMessage") if isinstance(edit, dict) else None
@@ -533,19 +542,32 @@ class SignalAdapter:
             if isinstance(data, dict):
                 group = _group_info(data)
                 if group.get("groupId") == group_id:
-                    relay_item = self._convert_relay(env, data, group)
-                    if relay_item is not None:
-                        return relay_item
-                    return self._convert_inbound(env)
-            elif isinstance(sent, dict) and _group_info(sent).get("groupId") == group_id:
+                    relay_item = self._convert_relay(
+                        env, data, group, updates_only=probe is not None,
+                    )
+                    if probe is None:
+                        if relay_item is not None:
+                            return relay_item
+                        return self._convert_inbound(env)
+                    if isinstance(relay_item, RelayMembershipChanged):
+                        # Invalidate here so a snapshot already in flight cannot verify.
+                        probe[1].invalidate()
+                        return None
+            elif (
+                probe is None
+                and isinstance(sent, dict)
+                and _group_info(sent).get("groupId") == group_id
+            ):
                 logger.info("dropped relay group sync copy")
         except Exception:  # noqa: BLE001 - drop just this item without logging its content
-            logger.warning("dropped malformed Signal envelope")
-            return None
+            if probe is None:
+                logger.warning("dropped malformed Signal envelope")
+                return None
+            # Before activation, ordinary conversion and allowlisting still apply.
         return self._convert_inbound(env)
 
     def _convert_relay(
-        self, env: dict, data: dict, group: dict
+        self, env: dict, data: dict, group: dict, *, updates_only: bool,
     ) -> RelayMessage | RelayReaction | NotRelayable | RelayMembershipChanged | None:
         """Convert a message in the configured group if the relay claims it."""
         # JSON null counts as absent, as in the ordinary conversion; any other
@@ -560,7 +582,7 @@ class SignalAdapter:
         update_type = group.get("type")
         if isinstance(update_type, str) and update_type == "UPDATE":
             return RelayMembershipChanged()
-        if not sender or sender != self._owner:
+        if updates_only or not sender or sender != self._owner:
             return None
         if env.get("editMessage") is not None:
             return NotRelayable()
@@ -859,11 +881,13 @@ class SignalCliRestBridge:
         *,
         send_timeout: float,
         open_timeout: float,
+        relay_configured: bool = False,
     ):
         self._base_url = base_url.rstrip("/")
         self._account = account
         self._send_timeout = send_timeout
         self._open_timeout = open_timeout
+        self._relay_configured = relay_configured
 
     def _build_client(self):
         """The ONLY place an HTTP client is constructed, so no phase goes unbounded.
@@ -888,7 +912,12 @@ class SignalCliRestBridge:
                 async for raw in socket:
                     yield json.loads(raw)
         except Exception as exc:  # noqa: BLE001 - normalise every failure
-            raise SignalBridgeError(f"receive websocket failed: {exc}") from exc
+            if not self._relay_configured:
+                raise SignalBridgeError(f"receive websocket failed: {exc}") from exc
+        else:
+            return
+        # Leave the handler before raising so __context__ holds no bridge error.
+        raise SignalBridgeError("receive websocket failed") from None
 
     async def send(
         self,

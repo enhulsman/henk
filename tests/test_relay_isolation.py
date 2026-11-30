@@ -8,7 +8,7 @@ import logging
 import os
 import time
 import traceback
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from copy import deepcopy
 from dataclasses import fields
 from inspect import signature
@@ -22,6 +22,7 @@ from henk import __main__, runtime
 from henk.agent.turns import OwnerTurn
 from henk.audit import AuditLog
 from henk.channel.base import RelayMessage, RelayReaction
+from henk.channel.signal import SignalBridgeError
 from henk.config import Config
 from henk.relay.envelope import build_envelope, parse_envelope, serialize_envelope
 from tests.test_config import _minimal_raw
@@ -442,6 +443,76 @@ async def test_relay_transport_failure_diagnostics_are_safe(relay_local, caplog,
             [attempt] = failures
             assert INBOUND.encode() in attempt.content
     rig.assert_isolated(INBOUND, GROUP_ID)
+
+
+@pytest.mark.parametrize("state", ["startup-probe", "unverified", "active", "unconfigured"])
+async def test_signal_receive_close_diagnostics_at_bridge_boundary(
+    relay_local, monkeypatch, caplog, state,
+):
+    rig = relay_local
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+    if state != "startup-probe":
+        release_probe.set()
+
+    async def read_members(adapter, settings):
+        probe_started.set()
+        await release_probe.wait()
+        if state == "unverified":
+            return None
+        return frozenset({OWNER, ACCOUNT})
+
+    monkeypatch.setattr(runtime.SignalAdapter, "read_relay_members", read_members)
+    rig.build(enabled=state != "unconfigured")
+    bridge = rig.app._adapter._bridge
+    receive = bridge.receive
+    failures = []
+
+    async def observe_bridge_failure():
+        try:
+            async with aclosing(receive()) as stream:
+                async for frame in stream:
+                    yield frame
+        except SignalBridgeError as error:
+            failures.append(error)
+            raise
+
+    monkeypatch.setattr(bridge, "receive", observe_bridge_failure)
+    reason = f"{INBOUND} {GROUP_ID}"
+    async with rig.running(relay=state == "active"):
+        if state == "startup-probe":
+            await asyncio.wait_for(probe_started.wait(), 4)
+            assert not release_probe.is_set()
+        elif state == "unverified":
+            await eventually(lambda: rig.at(f"/{NOTIFY}"))
+        assert (rig.app._adapter._relay is not None) == (state == "active")
+
+        rig.close_signal_with(reason)
+        await eventually(lambda: failures)
+
+    [failure] = failures
+    [warning] = [
+        record for record in caplog.records
+        if record.name == "henk.channel.signal"
+        and record.getMessage().startswith("signal bridge receive failed")
+    ]
+    if state == "unconfigured":
+        close_detail = (
+            f"received 1011 (internal error) {reason}; then sent 1011 (internal error) {reason}"
+        )
+        expected = f"receive websocket failed: {close_detail}"
+        assert str(failure) == expected
+        assert repr(failure) == f"SignalBridgeError({expected!r})"
+        assert str(failure.__cause__) == close_detail
+        assert warning.getMessage() == f"signal bridge receive failed ({expected}); backing off 1.0s"
+    else:
+        canaries = (INBOUND, GROUP_ID)
+        assert_absent(caplog.text, canaries, "formatted receive-failure logs")
+        for record in caplog.records:
+            assert_absent(record.args, canaries, "receive-failure log arguments")
+        assert_safe_exception(failure, canaries)
+        assert str(failure) == "receive websocket failed"
+        assert warning.getMessage() == "signal bridge receive failed (bridge error); backing off 1.0s"
 
 
 @pytest.mark.parametrize("state", ["cold", "open", "busy"])

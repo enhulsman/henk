@@ -7,7 +7,8 @@ import json
 import logging
 import os
 import time
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
+from unittest.mock import Mock
 from uuid import uuid4
 
 import httpx
@@ -337,6 +338,151 @@ async def test_unknown_or_unverified_group_keeps_relay_off(
 
 
 UNVERIFIED_READ = runtime.SignalAdapter.read_relay_members
+
+
+@pytest.mark.parametrize("edited", [False, True], ids=["data-message", "edit-message"])
+async def test_startup_group_update_revokes_snapshot_before_relay_sends(rig, monkeypatch, edited):
+    rig.release_probe.clear()
+    second_read_started = asyncio.Event()
+    release_second_read = asyncio.Event()
+    memberships = []
+    invalidations = []
+    startup = RelayMembership.startup
+    invalidate = RelayMembership.invalidate
+
+    async def observe_startup(membership):
+        memberships.append(membership)
+        return await startup(membership)
+
+    def observe_invalidation(membership):
+        invalidations.append(membership)
+        invalidate(membership)
+
+    async def read_members(adapter, settings):
+        rig.reads.append(adapter)
+        snapshot = rig.roster
+        if len(rig.reads) == 1:
+            rig.probe_started.set()
+            await rig.release_probe.wait()
+        else:
+            second_read_started.set()
+            await release_second_read.wait()
+        return snapshot
+
+    monkeypatch.setattr(RelayMembership, "startup", observe_startup)
+    monkeypatch.setattr(RelayMembership, "invalidate", observe_invalidation)
+    monkeypatch.setattr(runtime.SignalAdapter, "read_relay_members", read_members)
+    rig.build([_relay()])
+    update = signal(None, group=GROUP_ID)
+    env = update["envelope"]
+    data = env["dataMessage"]
+    del data["message"]
+    data["groupInfo"]["type"] = "UPDATE"
+    if edited:
+        env["editMessage"] = {"dataMessage": env.pop("dataMessage")}
+
+    receive = rig.bridge.receive
+    invalidated_on_receive = []
+
+    async def observe_receive():
+        async with aclosing(receive()) as stream:
+            async for frame in stream:
+                yield frame
+                if frame is update:
+                    invalidated_on_receive.append(invalidations[:])
+
+    monkeypatch.setattr(rig.bridge, "receive", observe_receive)
+
+    async with rig.running():
+        await asyncio.wait_for(rig.probe_started.wait(), 4)
+        [membership] = memberships
+        rig.roster = frozenset({ACCOUNT})
+        rig.feed(update, signal("direct"))
+        await eventually(lambda: rig.bridge.sends == [(OWNER, "direct answer")])
+        assert not membership.can_send()
+        assert rig.requests == rig.subscriptions == []
+
+        rig.outbox(text="reply awaiting roster verification")
+        rig.release_probe.set()
+        await eventually(lambda: second_read_started.is_set() or membership.startup_passed)
+        assert not membership.can_send(), "the outdated roster authorized a group send"
+        assert second_read_started.is_set()
+        assert invalidations == [membership]
+        assert invalidated_on_receive == [[membership]]
+        assert len(rig.reads) == 2
+        assert rig.app._adapter._relay is None
+        assert all(call["recipient"] == OWNER for call in rig.bridge.send_attempts)
+
+        release_second_read.set()
+        await rig.ready()
+        await eventually(lambda: rig.relay_records() and rig.requests)
+        assert membership.startup_passed and membership.paused
+        assert not membership.can_send()
+
+    [alert] = rig.requests
+    assert str(alert.url) == BASE + "/fixed-notify"
+    assert alert.content.decode() == (
+        "Henk paused the Pam relay: the Pam group has members that are not configured, or is "
+        "missing one. It resumes by itself when the members match the configuration."
+    )
+    assert len(rig.reads) == 2
+    assert [row["outcome"] for row in rig.relay_records()] == ["paused"]
+    assert all(call["recipient"] == OWNER for call in rig.bridge.send_attempts)
+
+
+@pytest.mark.parametrize("kind", ["other-group-update", "relay-text", "relay-reaction"])
+async def test_startup_ignores_group_traffic_except_configured_update(
+    rig, monkeypatch, caplog, kind,
+):
+    caplog.set_level(logging.DEBUG)
+    rig.release_probe.clear()
+    rig.build([_relay()])
+    gate = rig.app._dispatcher._gate
+    for name in ("has_pending", "deliver", "deliver_reaction"):
+        monkeypatch.setattr(gate, name, Mock(wraps=getattr(gate, name)))
+    invalidate = Mock()
+    monkeypatch.setattr(RelayMembership, "invalidate", invalidate)
+    canary = "startup-relay-canary"
+    if kind == "other-group-update":
+        frame = signal(None, group="g1")
+        data = frame["envelope"]["dataMessage"]
+        del data["message"]
+        data["groupInfo"]["type"] = "UPDATE"
+    elif kind == "relay-text":
+        frame = signal(canary, group=GROUP_ID)
+    else:
+        frame = signal("", group=GROUP_ID, reaction_to=1700000000123)
+        frame["envelope"]["dataMessage"]["reaction"]["emoji"] = canary
+
+    async with rig.running():
+        await asyncio.wait_for(rig.probe_started.wait(), 4)
+        # A following DM marks that the receive loop processed the group frame.
+        rig.feed(frame, signal("direct", timestamp=1700000000002))
+        await eventually(lambda: rig.bridge.receipts == [(OWNER, 1700000000002)])
+        await eventually(lambda: rig.bridge.sends == [(OWNER, "direct answer")])
+        assert all(isinstance(item, (InboundMessage, InboundReaction)) for item in rig.dispatch)
+        assert rig.app._dispatcher.relay_queue.empty()
+        assert rig.app._dispatcher._relay is None
+        assert rig.requests == rig.subscriptions == rig.relay_records() == []
+        assert len(rig.turns) == 1 and rig.turns[0][1].endswith("direct")
+        await eventually(lambda: len(rig.bridge.typing) == 2)
+        assert sorted(rig.bridge.ack_attempts) == [
+            ("receipt", OWNER), ("start", OWNER), ("stop", OWNER),
+        ]
+        gate.has_pending.assert_called_once_with()
+        gate.deliver.assert_not_called()
+        gate.deliver_reaction.assert_not_called()
+        invalidate.assert_not_called()
+        assert canary not in caplog.text
+        assert all(canary not in repr(record.args) for record in caplog.records)
+
+        rig.release_probe.set()
+        await rig.ready()
+        membership = rig.app._adapter._relay_membership
+        assert membership.can_send()
+        assert len(rig.reads) == 1
+        invalidate.assert_not_called()
+        assert rig.inbox() == rig.relay_records() == []
 
 
 async def test_success_activates_one_pipeline_with_restored_refs_and_shared_presence(

@@ -179,6 +179,7 @@ def build_runtime(config: Config) -> tuple[App, httpx.AsyncClient]:
         config.signal.account,
         send_timeout=config.signal.send_timeout_seconds,
         open_timeout=config.signal.open_timeout_seconds,
+        relay_configured=bool(config.signal.relays),
     )
     adapter = SignalAdapter(
         bridge,
@@ -460,6 +461,13 @@ class _PamRelay:
         self._dispatcher = dispatcher
         self._audit = audit
         self._acknowledgement = acknowledgement
+        self._membership = RelayMembership(
+            settings.members,
+            account=config.signal.account,
+            read=partial(adapter.read_relay_members, settings),
+            alert=self._alert,
+        )
+        adapter.prepare_relay(settings, self._membership)
 
     async def _alert(self, text: str) -> None:
         ntfy = self._config.ntfy
@@ -474,15 +482,7 @@ class _PamRelay:
         response.raise_for_status()
 
     async def run(self) -> None:
-        config = self._config
-        settings = self._settings
-        adapter = self._adapter
-        membership = RelayMembership(
-            settings.members,
-            account=config.signal.account,
-            read=partial(adapter.read_relay_members, settings),
-            alert=self._alert,
-        )
+        membership = self._membership
         try:
             if await membership.startup():
                 await self._run_checked(membership)
