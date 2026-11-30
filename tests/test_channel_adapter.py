@@ -351,6 +351,7 @@ MUST_SCAN = [
     Path("henk/relay/inbound.py"),
     Path("henk/relay/membership.py"),
     Path("henk/relay/outbound.py"),
+    Path("henk/relay/presence.py"),
 ]
 
 

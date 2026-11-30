@@ -1,0 +1,512 @@
+"""Exercise relay isolation at the running app's transport and storage boundaries."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+import traceback
+from contextlib import asynccontextmanager
+from copy import deepcopy
+from dataclasses import fields
+from inspect import signature
+from unittest.mock import Mock
+from uuid import uuid4
+
+import httpx
+import pytest
+
+from henk import __main__, runtime
+from henk.agent.turns import OwnerTurn
+from henk.audit import AuditLog
+from henk.channel.base import RelayMessage, RelayReaction
+from henk.config import Config
+from henk.relay.envelope import build_envelope, parse_envelope, serialize_envelope
+from tests.test_config import _minimal_raw
+from tests.test_config_relay import GROUP_ID, KEY_ENV, KEY_HEX, OWNER, _relay
+from tests.test_relay_wiring import ACCOUNT, TOKEN, eventually, signal
+
+BROKER = "http://vps:2586"
+BRIDGE = "http://signal-stub.invalid"
+NOTIFY = "fixed-notify"
+KEY = bytes.fromhex(KEY_HEX)
+INBOUND = "canary-7f3a"
+OUTBOUND = "canary-9c1e"
+EMOJI = "🪼"
+SENT_REF = "1732468013579"
+DIRECT = "ordinary owner message"
+DIRECT_REPLY = "ordinary owner answer"
+DISCARD_ALERTS = {
+    "bad MAC": "Henk discarded a Pam relay message: the two keys differ or a message was altered.",
+    "clock": (
+        "Henk discarded a Pam relay message: it was dated in the future or too old; "
+        "check the clocks on rp5 and the workstation."
+    ),
+    "malformed": "Henk discarded a Pam relay message: it was not in the relay format.",
+}
+
+
+class OutboxStream(httpx.AsyncByteStream):
+    def __init__(self, frames):
+        self.frames = frames
+
+    async def __aiter__(self):
+        while True:
+            yield json.dumps(await self.frames.get()).encode() + b"\n"
+
+
+class WebSocketPeer(asyncio.Transport):
+    """In-memory link to a server protocol, with a real client handshake and frames."""
+
+    def __init__(self, client, server, ready):
+        self.client = client
+        self.server = server
+        self.ready = ready
+        self.loop = asyncio.get_running_loop()
+        self.closing = False
+
+    def set_write_buffer_limits(self, high=None, low=None):
+        pass
+
+    def is_closing(self):
+        return self.closing
+
+    def can_write_eof(self):
+        return False
+
+    def close(self):
+        if not self.closing:
+            self.closing = True
+            self.loop.call_soon(self.client.connection_lost, None)
+
+    abort = close
+
+    def write(self, data):
+        from websockets.http11 import Request
+
+        self.server.receive_data(data)
+        for event in self.server.events_received():
+            if isinstance(event, Request):
+                self.server.send_response(self.server.accept(event))
+                self.ready.put_nowait(self)
+        self.flush()
+
+    def flush(self):
+        for data in self.server.data_to_send():
+            if data:
+                self.loop.call_soon(self.client.data_received, data)
+            else:
+                self.close()
+
+
+class LocalRelay:
+    def __init__(self, tmp_path, monkeypatch, caplog):
+        import websockets
+        from websockets.server import ServerProtocol
+
+        self.root = tmp_path / "audit"
+        self.root.mkdir()
+        self.requests = []
+        self.ws_urls = []
+        self.ws_ready = asyncio.Queue()
+        self.frames = asyncio.Queue()
+        self.audit_attempts = []
+        self.turns = []
+        self.factory_calls = []
+        self.turn_started = asyncio.Event()
+        self.release_turn = asyncio.Event()
+        self.release_turn.set()
+        self.respond = self.response
+        self.logs = caplog
+        self.monkeypatch = monkeypatch
+
+        # Run real WebSocket I/O above asyncio's connection boundary. The
+        # server protocol exchanges frames in memory and opens no sockets.
+        connect = websockets.connect
+
+        def local_connect(url, **kwargs):
+            self.ws_urls.append(url)
+            assert url == f"ws://signal-stub.invalid/v1/receive/{ACCOUNT}"
+            return connect(url, **kwargs)
+
+        async def create_connection(factory, host, port, **kwargs):
+            assert (host, port) == ("signal-stub.invalid", 80)
+            client = factory()
+            peer = WebSocketPeer(client, ServerProtocol(), self.ws_ready)
+            client.connection_made(peer)
+            return peer, client
+
+        self.ws_connect = create_connection
+        monkeypatch.setattr(websockets, "connect", local_connect)
+        for name in ("http_proxy", "https_proxy", "all_proxy", "ws_proxy", "wss_proxy"):
+            monkeypatch.delenv(name, raising=False)
+            monkeypatch.delenv(name.upper(), raising=False)
+        monkeypatch.setenv("NO_PROXY", "*")
+        monkeypatch.setenv("no_proxy", "*")
+
+        # Each production HTTP consumer uses an actual AsyncClient, including
+        # response/status handling, streaming, and the redirect policy.
+        client_class = httpx.AsyncClient
+
+        def local_client(*args, **kwargs):
+            return client_class(*args, transport=httpx.MockTransport(self.handle_http), **kwargs)
+
+        monkeypatch.setattr(httpx, "AsyncClient", local_client)
+
+        async def read_members(adapter, settings=None):
+            return frozenset({OWNER, ACCOUNT})
+
+        monkeypatch.setattr(runtime.SignalAdapter, "read_relay_members", read_members)
+        write = AuditLog.write
+
+        def observe_write(writer, record):
+            self.audit_attempts.append((writer._path, deepcopy(record)))
+            return write(writer, record)
+
+        monkeypatch.setattr(AuditLog, "write", observe_write)
+
+        def create(factory, *args, **kwargs):
+            self.factory_calls.append((factory.profile, args, kwargs, KEY_ENV in os.environ))
+            rig = self
+
+            class Session:
+                async def run_turn(self, text):
+                    rig.turns.append(text)
+                    rig.turn_started.set()
+                    await rig.release_turn.wait()
+                    return DIRECT_REPLY
+
+                async def close(self):
+                    pass
+
+            return Session()
+
+        monkeypatch.setattr(runtime.SdkSessionFactory, "create", create)
+
+        # Exercise main's logging setup before starting the real async runtime.
+        # Preserve pytest's handlers and restore every level when the test ends.
+        monkeypatch.setenv("HENK_LOG_LEVEL", "DEBUG")
+        caplog.set_level(logging.DEBUG)
+        for name in ("websockets", "httpx", "httpcore"):
+            monkeypatch.setattr(logging.getLogger(name), "level", logging.DEBUG)
+
+    def build(self, *, enabled=True, settings=None):
+        raw = _minimal_raw(OWNER)
+        raw["signal"]["bridge_url"] = BRIDGE
+        raw["signal"]["relays"] = [_relay(**(settings or {}))] if enabled else []
+        raw["endpoints"]["ntfy"] = {"base_url": BROKER, "topic": NOTIFY}
+        raw["audit"] = {"path": str(self.root / "audit.jsonl")}
+        raw["store"] = {"path": str(self.root / "store.db")}
+        self.config = Config.from_dict(raw, env={KEY_ENV: KEY_HEX, "NTFY_TOKEN": TOKEN})
+        self.monkeypatch.setenv(KEY_ENV, KEY_HEX)
+        with self.monkeypatch.context() as patch:
+            patch.setattr(Config, "load", lambda path: self.config)
+            # Capture the coroutine passed to asyncio.run() in the synchronous
+            # entry point. The test then runs its components on pytest's loop.
+            patch.setattr(__main__, "_amain", runtime.build_runtime)
+            instances = []
+            patch.setattr(__main__.asyncio, "run", instances.append)
+            self.logging_setup = Mock(wraps=logging.basicConfig)
+            patch.setattr(logging, "basicConfig", self.logging_setup)
+            __main__.main()
+        [self.app, self.client] = instances[0]
+        self.core = self.app._dispatcher._core
+
+    async def handle_http(self, request):
+        self.requests.append(request)
+        return self.respond(request)
+
+    def response(self, request):
+        if request.url.path == "/pam-outbox/json":
+            return httpx.Response(200, stream=OutboxStream(self.frames))
+        if request.url.path == "/v2/send":
+            payload = json.loads(request.content)
+            timestamp = SENT_REF if payload["recipients"] == [GROUP_ID] else "1700000000999"
+            return httpx.Response(201, json=[{"timestamp": timestamp}])
+        return httpx.Response(200)
+
+    @asynccontextmanager
+    async def running(self, *, relay=True):
+        loop = asyncio.get_running_loop()
+        with self.monkeypatch.context() as patch:
+            patch.setattr(loop, "create_connection", self.ws_connect)
+            async with self.client:
+                task = asyncio.create_task(self.app.run())
+                try:
+                    self.peer = await asyncio.wait_for(self.ws_ready.get(), 4)
+                    if relay:
+                        await eventually(lambda: self.at("/pam-outbox/json"))
+                    yield
+                finally:
+                    self.release_turn.set()
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, 4)
+
+    def feed(self, frame):
+        self.peer.server.send_text(json.dumps(frame, ensure_ascii=False).encode())
+        self.peer.flush()
+
+    def close_signal_with(self, reason):
+        self.peer.server.send_close(1011, reason)
+        self.peer.flush()
+
+    def queue_outbox(self, body):
+        ntfy_id = str(uuid4())
+        self.frames.put_nowait({
+            "id": ntfy_id, "event": "message", "topic": "pam-outbox", "message": body,
+        })
+        return ntfy_id
+
+    def outbox(self, text, **extras):
+        envelope = build_envelope("pam-outbox", KEY, ts=now_ms(), kind="text", text=text)
+        body = json.loads(serialize_envelope(envelope))
+        return envelope.id, self.queue_outbox(json.dumps({**body, **extras}))
+
+    def at(self, path):
+        return [request for request in self.requests if request.url.path == path]
+
+    def inbox(self):
+        return [parse_envelope("pam-inbox", KEY, request.content, now_ms=now_ms())
+                for request in self.at("/pam-inbox")]
+
+    def sends(self):
+        return [json.loads(request.content) for request in self.at("/v2/send")]
+
+    async def checkpointed(self, ntfy_id):
+        path = self.root / "pam-outbox-offset"
+        await eventually(lambda: path.exists() and path.read_text().strip() == ntfy_id)
+
+    def files(self):
+        return {path.relative_to(self.root): path.read_bytes()
+                for path in self.root.rglob("*") if path.is_file()}
+
+    def assert_isolated(self, *canaries, except_file=None):
+        files = self.files()
+        for path, body in files.items():
+            if str(path) != except_file:
+                assert_absent(body, canaries, str(path))
+        for path in (self.config.audit.triage_recordings_dir, self.config.audit.triage_replays_dir):
+            for artifact in path.rglob("*"):
+                if artifact.is_file():
+                    assert_absent(artifact.read_bytes(), canaries, artifact.name)
+        assert_absent(self.audit_attempts, canaries, "audit writer arguments")
+        assert_absent(self.turns, canaries, "model turns")
+        assert_absent(self.factory_calls, canaries, "SDK factory calls")
+        assert_absent(self.logs.text, canaries, "formatted logs")
+        for record in self.logs.records:
+            assert_absent(vars(record), canaries, f"{record.name} record arguments")
+            if record.exc_info:
+                assert_safe_exception(record.exc_info[1], canaries)
+
+
+@pytest.fixture
+def relay_local(tmp_path, monkeypatch, caplog):
+    return LocalRelay(tmp_path, monkeypatch, caplog)
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def assert_absent(value, canaries, location):
+    data = value if isinstance(value, bytes) else repr(value).encode()
+    for canary in canaries:
+        escaped = json.dumps(canary)[1:-1].encode()
+        assert canary.encode() not in data, location
+        assert escaped.lower() not in data.lower(), location
+
+
+def assert_safe_exception(error, canaries):
+    inspected = set()
+    pending = [error]
+    while pending:
+        error = pending.pop()
+        if error is None or error in inspected:
+            continue
+        inspected.add(error)
+        assert_absent((str(error), repr(error), error.args), canaries, "exception")
+        assert_absent("".join(traceback.format_exception(error)), canaries, "traceback")
+        pending.extend((error.__cause__, error.__context__))
+        if isinstance(error, BaseExceptionGroup):
+            pending.extend(error.exceptions)
+
+
+def assert_sent(rig, recipient, text):
+    assert any(send["recipients"] == [recipient] and send["message"] == text
+               for send in rig.sends())
+
+
+async def test_relay_canaries_and_emoji_use_only_their_transports(relay_local):
+    rig = relay_local
+    rig.build()
+    async with rig.running():
+        rig.feed(signal(INBOUND, group=GROUP_ID, timestamp=now_ms()))
+        await eventually(lambda: len(rig.inbox()) == 1)
+        [inbound] = rig.inbox()
+        assert (inbound.kind, inbound.text) == ("text", INBOUND)
+        outbox_id, ntfy_id = rig.outbox(OUTBOUND)
+        await rig.checkpointed(ntfy_id)
+        assert_sent(rig, GROUP_ID, OUTBOUND)
+        assert any((item.kind, item.ref) == ("ack", outbox_id) for item in rig.inbox())
+
+        reaction = signal("", group=GROUP_ID, timestamp=now_ms(), reaction_to=int(SENT_REF))
+        reaction["envelope"]["dataMessage"]["reaction"]["emoji"] = EMOJI
+        rig.feed(reaction)
+        await eventually(lambda: any(item.kind == "reaction" for item in rig.inbox()))
+        [item] = [item for item in rig.inbox() if item.kind == "reaction"]
+        assert (item.text, item.ref) == (EMOJI, outbox_id)
+
+        rig.feed(signal(DIRECT))
+        await eventually(lambda: any(send["recipients"] == [OWNER] for send in rig.sends()))
+        assert_sent(rig, OWNER, DIRECT_REPLY)
+        await asyncio.wait_for(rig.core._queue.join(), 4)
+    assert rig.config.triage_recording.enabled
+    assert (rig.root / "store.db").stat().st_size > 0
+    assert (rig.root / "audit.jsonl").stat().st_size > 0
+    assert len(rig.factory_calls) == len(rig.turns) == 1
+    assert not rig.factory_calls[0][-1]
+    rig.assert_isolated(INBOUND, OUTBOUND, EMOJI)
+
+    seen = rig.root / "pam-relay-seen.json"
+    assert json.loads(seen.read_text())[outbox_id]["sent_refs"] == {"1": SENT_REF}
+    rig.assert_isolated(SENT_REF, except_file=seen.name)
+    # Requests include envelopes and Signal sends. The bridge response and the
+    # owner reaction input are excluded because they introduce the reference.
+    assert_absent([request.content for request in rig.requests], (SENT_REF,), "requests")
+
+
+@pytest.mark.parametrize(("item", "content"), [
+    (RelayMessage(text=INBOUND, timestamp=1700000000001, channel_ref=None), INBOUND),
+    (RelayReaction(emoji=EMOJI, timestamp=1700000000001, target_ref=SENT_REF), EMOJI),
+])
+def test_relay_repr_hides_content(item, content):
+    assert_absent(repr(item), (content,), type(item).__name__)
+
+
+@pytest.mark.parametrize("cause", ["malformed", "bad MAC", "clock"])
+async def test_outbox_discard_never_attempts_audit(relay_local, caplog, cause):
+    rig = relay_local
+    rig.build()
+    ts = now_ms() + 310_000 if cause == "clock" else now_ms()
+    body = json.loads(serialize_envelope(build_envelope(
+        "pam-outbox", KEY, ts=ts, kind="text", text=OUTBOUND,
+    )))
+    if cause == "malformed":
+        body["v"] = True
+    if cause == "bad MAC":
+        body["mac"] = "0" * 64
+    async with rig.running():
+        ntfy_id = rig.queue_outbox(json.dumps(body))
+        await rig.checkpointed(ntfy_id)
+        assert f"Pam relay discard ({cause})" in caplog.messages
+        assert [(request.method, str(request.url)) for request in rig.requests] == [
+            ("GET", f"{BROKER}/pam-outbox/json"), ("POST", f"{BROKER}/{NOTIFY}"),
+        ]
+        [alert] = rig.at(f"/{NOTIFY}")
+        assert alert.content.decode() == DISCARD_ALERTS[cause]
+        assert alert.headers["authorization"] == f"Bearer {TOKEN}"
+        assert rig.audit_attempts == rig.sends() == rig.inbox() == []
+    assert rig.audit_attempts == []
+    rig.assert_isolated(OUTBOUND, body["mac"], GROUP_ID)
+
+
+@pytest.mark.parametrize("failure", ["http-transport", "http-response", "websocket-close"])
+async def test_relay_transport_failure_diagnostics_are_safe(relay_local, caplog, failure):
+    rig = relay_local
+    rig.build()
+    detail = f"{INBOUND} {GROUP_ID}"
+    failures = []
+
+    def respond(request):
+        if request.url.path == "/pam-inbox" and not failures and failure != "websocket-close":
+            failures.append(request)
+            if failure == "http-transport":
+                raise httpx.ReadError(detail, request=request)
+            return httpx.Response(503, content=detail.encode())
+        return rig.response(request)
+
+    rig.respond = respond
+    async with rig.running():
+        rig.feed(signal(INBOUND, group=GROUP_ID, timestamp=now_ms()))
+        await eventually(lambda: rig.at("/pam-inbox"))
+        if failure == "websocket-close":
+            rig.close_signal_with(detail)
+            await eventually(lambda: any("signal bridge receive failed" in line for line in caplog.messages))
+        else:
+            await eventually(lambda: any("inbound Pam relay publish failed" in line
+                                         for line in caplog.messages))
+            await eventually(lambda: len(rig.inbox()) == 2)
+            [attempt] = failures
+            assert INBOUND.encode() in attempt.content
+    rig.assert_isolated(INBOUND, GROUP_ID)
+
+
+@pytest.mark.parametrize("state", ["cold", "open", "busy"])
+async def test_relay_bypasses_owner_turn_queue_gate_and_commands(relay_local, monkeypatch, state):
+    rig = relay_local
+    rig.build()
+    assert [field.name for field in fields(OwnerTurn)] == ["text"]
+    assert list(signature(rig.core.submit).parameters) == ["text"]
+
+    gate = rig.app._dispatcher._gate
+    spies = []
+    for obj, names in (
+        (gate, ("has_pending", "deliver", "deliver_reaction", "authorize", "enter_turn", "exit_turn")),
+        (rig.core, ("submit", "_handle_command")),
+        (rig.core._queue, ("put_nowait",)),
+    ):
+        for name in names:
+            spy = Mock(wraps=getattr(obj, name))
+            monkeypatch.setattr(obj, name, spy)
+            spies.append(spy)
+
+    async with rig.running():
+        if state == "busy":
+            rig.release_turn.clear()
+        if state != "cold":
+            rig.feed(signal(DIRECT))
+            await asyncio.wait_for(rig.turn_started.wait(), 4)
+        if state == "open":
+            await asyncio.wait_for(rig.core._queue.join(), 4)
+        session = rig.core._session
+        assert (session is None) == (state == "cold")
+        assert (not rig.release_turn.is_set()) == (state == "busy")
+        before = [spy.mock_calls[:] for spy in spies], rig.factory_calls[:], rig.turns[:]
+        owner_audit = None if state == "cold" else rig.core._acc.turn_count
+
+        outbox_id, ntfy_id = rig.outbox(OUTBOUND)
+        await rig.checkpointed(ntfy_id)
+        assert_sent(rig, GROUP_ID, OUTBOUND)
+        rig.feed(signal(INBOUND, group=GROUP_ID, timestamp=now_ms()))
+        rig.feed(signal("", group=GROUP_ID, timestamp=now_ms(), reaction_to=int(SENT_REF)))
+        await eventually(lambda: len(rig.inbox()) == 3)
+        assert any((item.kind, item.text) == ("text", INBOUND) for item in rig.inbox())
+        assert any((item.kind, item.ref) == ("reaction", outbox_id) for item in rig.inbox())
+        assert ([spy.mock_calls[:] for spy in spies], rig.factory_calls, rig.turns) == before
+        assert rig.core._queue.empty()
+        assert rig.core._session is session
+        assert (None if state == "cold" else rig.core._acc.turn_count) == owner_audit
+
+        rig.release_turn.set()
+        if state == "cold":
+            rig.feed(signal(DIRECT))
+        await eventually(lambda: any(send["recipients"] == [OWNER] for send in rig.sends()))
+        await asyncio.wait_for(rig.core._queue.join(), 4)
+        assert_sent(rig, OWNER, DIRECT_REPLY)
+    assert len(rig.factory_calls) == len(rig.turns) == 1
+    assert DIRECT in rig.turns[0]
+    rig.core.submit.assert_called_once_with(DIRECT)
+    rig.assert_isolated(INBOUND, OUTBOUND)
+
+
+def test_entrypoint_pins_transport_loggers_under_debug(relay_local):
+    relay_local.build()
+    assert relay_local.logging_setup.call_args.kwargs["level"] == "DEBUG"
+    for name in ("websockets", "httpx", "httpcore"):
+        assert logging.getLogger(name).getEffectiveLevel() == logging.WARNING
+
+    # The runtime has never been scheduled, but still owns a real client.
+    asyncio.run(relay_local.client.aclose())

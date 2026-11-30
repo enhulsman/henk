@@ -216,8 +216,10 @@ class SignalAdapter:
                     self._backoff_base * (2**attempt), self._max_backoff
                 )
                 attempt += 1
+                # A websocket close reason can echo a relay frame or its group.
+                detail = "bridge error" if self._relay is not None else exc
                 logger.warning(
-                    "signal bridge receive failed (%s); backing off %.1fs", exc, delay
+                    "signal bridge receive failed (%s); backing off %.1fs", detail, delay
                 )
                 await self._sleep(delay)
             else:
