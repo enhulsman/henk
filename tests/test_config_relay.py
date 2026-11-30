@@ -36,7 +36,157 @@ def _relay(**settings):
 def _raw_with_relays(relays):
     raw = _minimal_raw(OWNER)
     raw["signal"]["relays"] = relays
+    if relays:
+        raw["endpoints"]["ntfy"]["base_url"] = "http://vps:2586"
     return raw
+
+
+def _load_raw(tmp_path, raw, *, env):
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    return Config.load(path, env=env)
+
+
+def _relay_topic_error(key, topic):
+    return (
+        f"{key} ({topic}) is a Pam relay topic — nothing else may "
+        "subscribe to pam-inbox or pam-outbox while signal.relays is set"
+    )
+
+
+RELAY_NTFY_ERROR = (
+    "endpoints.ntfy.base_url must be http://vps:2586 while signal.relays is set "
+    "— relay text stays on the tailnet"
+)
+
+
+@pytest.mark.parametrize(
+    "key", ["events.events_topic", "events.handoffs_topic", "sessions.topic"]
+)
+@pytest.mark.parametrize(
+    ("value", "relay_topic"),
+    [
+        ("pam-outbox", "pam-outbox"),
+        ("pam-inbox", "pam-inbox"),
+        (" pam-outbox ", "pam-outbox"),
+        ("henk-events,pam-outbox", "pam-outbox"),
+        ("pam-outbox-archive", None),
+    ],
+)
+@pytest.mark.parametrize("enabled", [True, False], ids=["relay", "no-relay"])
+def test_relay_topics_are_reserved_for_the_relay(tmp_path, key, value, relay_topic, enabled):
+    raw = _raw_with_relays([_relay()] if enabled else [])
+    section, field = key.split(".")
+    raw[section] = {field: value}
+
+    if enabled and relay_topic is not None:
+        with pytest.raises(ConfigError) as caught:
+            _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX})
+        assert str(caught.value) == _relay_topic_error(key, relay_topic)
+    elif section == "sessions" and "," in value:
+        # Sessions already refuses every comma-separated list in relay-off mode.
+        with pytest.raises(
+            ConfigError, match=r"sessions\.topic must be a SINGLE ntfy topic name"
+        ):
+            _load_raw(tmp_path, raw, env={})
+    else:
+        config = _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX} if enabled else {})
+        expected = value.strip() if section == "sessions" else value
+        assert getattr(getattr(config, section), field) == expected
+
+
+@pytest.mark.parametrize("budget", [3, 1799])
+def test_relay_signal_budget_must_fit_one_part(tmp_path, budget):
+    raw = _raw_with_relays([_relay()])
+    raw["signal"]["safe_length"] = budget
+
+    with pytest.raises(ConfigError) as caught:
+        _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX})
+
+    assert str(caught.value) == (
+        f"signal.safe_length ({budget}) must be at least 1800 bytes while "
+        "signal.relays is set — one relay part must fit in one Signal message"
+    )
+
+
+@pytest.mark.parametrize(
+    ("enabled", "budget", "expected"),
+    [(True, 1800, 1800), (True, None, 2000), (False, 1799, 1799)],
+    ids=["relay-floor", "relay-default", "no-relay"],
+)
+def test_valid_signal_budgets_load(tmp_path, enabled, budget, expected):
+    raw = _raw_with_relays([_relay()] if enabled else [])
+    if budget is not None:
+        raw["signal"]["safe_length"] = budget
+
+    config = _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX} if enabled else {})
+
+    assert config.signal.safe_length == expected
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://ntfy.hulsman.dev",
+        "https://vps:2586",
+        "http://vps:2587",
+        "http://vps:2586/x",
+        "http://user@vps:2586",
+        "http://VPS-TS-IP:2586",
+        "http://vps:2586/?x=1",
+        "http://vps:2586/#fragment",
+        "http://vps:2586//",
+    ],
+)
+@pytest.mark.parametrize("enabled", [True, False], ids=["relay", "no-relay"])
+def test_other_ntfy_urls_are_refused_only_with_a_relay(tmp_path, url, enabled):
+    raw = _raw_with_relays([_relay()] if enabled else [])
+    raw["endpoints"]["ntfy"]["base_url"] = url
+
+    if enabled:
+        with pytest.raises(ConfigError) as caught:
+            _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX})
+        assert str(caught.value) == RELAY_NTFY_ERROR
+        assert url not in str(caught.value)
+    else:
+        assert _load_raw(tmp_path, raw, env={}).ntfy.base_url == url
+
+
+@pytest.mark.parametrize("url", ["http://vps:2586", "http://vps:2586/"])
+def test_tailnet_ntfy_base_url_loads_with_a_relay(tmp_path, url):
+    raw = _raw_with_relays([_relay()])
+    raw["endpoints"]["ntfy"]["base_url"] = url
+
+    assert _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX}).ntfy.base_url == url
+
+
+@pytest.mark.parametrize(
+    "bad_origin", [True, False], ids=["origin-first", "topic-before-budget"]
+)
+def test_relay_refusals_report_one_error_in_order(tmp_path, bad_origin):
+    raw = _raw_with_relays([_relay()])
+    raw["sessions"] = {"topic": "henk-events,pam-outbox"}
+    raw["signal"]["safe_length"] = 1799
+    if bad_origin:
+        raw["endpoints"]["ntfy"]["base_url"] = "http://n"
+
+    with pytest.raises(ConfigError) as caught:
+        _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX})
+
+    expected = (
+        RELAY_NTFY_ERROR if bad_origin else _relay_topic_error("sessions.topic", "pam-outbox")
+    )
+    assert str(caught.value) == expected
+
+
+def test_sample_config_loads_with_a_placeholder_relay(tmp_path):
+    raw = yaml.safe_load(SAMPLE.read_text(encoding="utf-8"))
+    raw["signal"]["relays"] = [_relay()]
+
+    config = _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX})
+
+    (relay,) = config.signal.relays
+    assert relay.group_id == GROUP_ID
 
 
 @pytest.mark.parametrize("explicit_empty", [False, True], ids=["absent", "empty"])

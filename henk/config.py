@@ -1117,6 +1117,11 @@ class Config:
                 "sessions", sessions_sec, SessionsConfig, _SESSIONS_SETTINGS
             ),
         )
+        raw_relays = signal_sec.get("relays", [])
+        if isinstance(raw_relays, list) and raw_relays:
+            # Give a relay topic its specific refusal even in a sessions topic
+            # list, which is also forbidden by the single-topic check below.
+            _validate_relay_ntfy(ntfy_sec.get("base_url"), events, sessions)
         _validate_sessions_settings(sessions)
 
         calendar = _calendar_settings(_optional_section(raw, "calendar", CalendarConfig))
@@ -1152,7 +1157,7 @@ class Config:
         )
 
         owner_id = require_nonempty(owner_sec, "id", "owner")
-        relays = _relay_settings(signal_sec.get("relays", []), owner_id)
+        relays = _relay_settings(raw_relays, owner_id)
         secrets = Secrets.from_env(env, calendar_enabled=calendar.enabled)
         if relays:
             secrets = dataclasses.replace(secrets, pam_relay_hmac_key=_relay_hmac_key(env))
@@ -1204,7 +1209,7 @@ class Config:
             signal=SignalConfig(
                 bridge_url=require_nonempty(signal_sec, "bridge_url", "signal"),
                 account=require_nonempty(signal_sec, "account", "signal"),
-                safe_length=_require_safe_length(signal_sec),
+                safe_length=_require_safe_length(signal_sec, relay_configured=bool(relays)),
                 # Pinned here as well as on the dataclass: this section reads
                 # inline literals, so the dataclass default alone does not
                 # determine what production gets. rp5's config.yaml is locally
@@ -1354,6 +1359,32 @@ _RELAY_TIMING_FIELDS = (
     "guard_max_envelopes",
     "guard_window_minutes",
 )
+
+
+def _validate_relay_ntfy(
+    configured_url: Any, events: EventsConfig, sessions: SessionsConfig
+) -> None:
+    relay_url = "http://vps:2586"
+    if configured_url not in (relay_url, f"{relay_url}/"):
+        raise ConfigError(
+            f"endpoints.ntfy.base_url must be {relay_url} while signal.relays is set "
+            "— relay text stays on the tailnet"
+        )
+
+    for key, topic_list in (
+        ("events.events_topic", events.events_topic),
+        ("events.handoffs_topic", events.handoffs_topic),
+        ("sessions.topic", sessions.topic),
+    ):
+        if not isinstance(topic_list, str):
+            continue
+        for name in topic_list.split(","):
+            topic = name.strip()
+            if topic in (envelope.INBOX, envelope.OUTBOX):
+                raise ConfigError(
+                    f"{key} ({topic}) is a Pam relay topic — nothing else may subscribe to "
+                    f"{envelope.INBOX} or {envelope.OUTBOX} while signal.relays is set"
+                )
 
 
 def _relay_settings(raw: Any, owner_id: str) -> tuple[RelayConfig, ...]:
@@ -1945,8 +1976,8 @@ def _optional_section(
     return value
 
 
-def _require_safe_length(signal_sec: Mapping[str, Any]) -> int:
-    """Refuse a safe length too small to hold a single code point.
+def _require_safe_length(signal_sec: Mapping[str, Any], *, relay_configured: bool) -> int:
+    """Require room for a single code point, or a full relay part when enabled.
 
     The splitter measures UTF-8 bytes and guarantees both that it never divides a
     code point and that concatenating its chunks reproduces the input. Below the
@@ -1955,6 +1986,11 @@ def _require_safe_length(signal_sec: Mapping[str, Any]) -> int:
     making no progress on the production send path.
     """
     value = int(signal_sec.get("safe_length", SignalConfig.safe_length))
+    if relay_configured and value < envelope.MAX_TEXT_BYTES:
+        raise ConfigError(
+            f"signal.safe_length ({value}) must be at least {envelope.MAX_TEXT_BYTES} bytes "
+            "while signal.relays is set — one relay part must fit in one Signal message"
+        )
     if value < MAX_CODE_POINT_BYTES:
         raise ConfigError(
             f"signal.safe_length ({value}) must be at least "

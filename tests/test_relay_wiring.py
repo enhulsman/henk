@@ -33,7 +33,7 @@ from tests.test_config import _minimal_raw
 from tests.test_config_relay import GROUP_ID, KEY_ENV, KEY_HEX, OWNER, _relay
 
 ACCOUNT = "+1"
-BASE = "http://ntfy.invalid"
+BASE = "http://vps:2586"
 TOKEN = "test-ntfy-token"
 KEY = bytes.fromhex(KEY_HEX)
 STARTUP_ALERT = (
