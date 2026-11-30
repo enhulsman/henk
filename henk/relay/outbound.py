@@ -384,11 +384,16 @@ class OutboundRelay:
         if self._wall_clock() * 1000 - oldest_ts > _MAX_SEND_AGE_MS:
             return await self._close(ident, batch, "stale", 0, {})
 
-        def check_first_send() -> None:
-            if self._wall_clock() * 1000 - oldest_ts > _MAX_SEND_AGE_MS:
+        started = False
+
+        def check_first_send(retrying: bool) -> None:
+            nonlocal started
+            if retrying:
+                # A second callback within the same send follows a bridge attempt.
+                started = True
+            if not started and self._wall_clock() * 1000 - oldest_ts > _MAX_SEND_AGE_MS:
                 raise _StaleBeforeSend
 
-        freshness_check: Callable[[], None] | None = check_first_send
         parts_sent = 0
         sent_parts: dict[str, tuple[str, float]] = {}
         adapter_partial = False
@@ -396,8 +401,7 @@ class OutboundRelay:
             while True:
                 if membership is not None:
                     withheld = await self._wait_for_membership(
-                        membership, batch.pause_count, oldest_ts,
-                        started=freshness_check is None,
+                        membership, batch.pause_count, oldest_ts, started=started,
                     )
                     if withheld is not None:
                         return await self._close(ident, batch, withheld, parts_sent, sent_parts)
@@ -405,7 +409,7 @@ class OutboundRelay:
                     return await self._close(ident, batch, "paused", parts_sent, sent_parts)
                 try:
                     delivery = await self._send_part(
-                        ident, part.text, str(index), sent_parts, freshness_check,
+                        ident, part.text, str(index), sent_parts, check_first_send,
                     )
                 except _StaleBeforeSend:
                     return await self._close(ident, batch, "stale", 0, {})
@@ -421,7 +425,7 @@ class OutboundRelay:
                     _LOG.warning("Pam relay send failed")
                     delivery = SendOutcome.FAILED
                 break
-            freshness_check = None
+            started = True
             if delivery is SendOutcome.DELIVERED:
                 self._guard.record_sent()
                 parts_sent += 1
@@ -440,14 +444,13 @@ class OutboundRelay:
 
     async def _send_part(
         self, ident: str, text: str, index: str, sent_parts: dict[str, tuple[str, float]],
-        freshness_check: Callable[[], None] | None,
+        check_first_send: Callable[[bool], None],
     ) -> SendOutcome:
         sent_at: float | None = None
 
         def check_send() -> None:
             nonlocal sent_at
-            if freshness_check is not None:
-                freshness_check()
+            check_first_send(sent_at is not None)
             # Use the first attempt. A retry can follow an accepted send whose response was lost.
             if sent_at is None:
                 sent_at = self._wall_clock()

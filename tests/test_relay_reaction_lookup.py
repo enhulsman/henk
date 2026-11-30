@@ -511,3 +511,37 @@ async def test_reaction_and_its_wrappers_hide_the_emoji_and_target_reference(
         for rendered in (repr(value), str(value)):
             assert item.emoji not in rendered
             assert item.target_ref not in rendered
+
+
+async def test_reaction_window_starts_at_bridge_attempt_after_send_lock_wait(
+    outbound, inbound, route, monkeypatch,
+):
+    dispatcher, _ = route
+    queue = dispatcher.relay_queue
+    admit = Mock(wraps=dispatcher.admit_relay)
+    monkeypatch.setattr(dispatcher, "admit_relay", admit)
+
+    async def send_after_lock_wait(_text, *, check_first_send):
+        outbound.clock.elapsed += 30
+        check_first_send()
+        outbound.clock.elapsed += 5
+        return SendOutcome.DELIVERED, REF
+
+    monkeypatch.setattr(outbound.channel, "send_relay", send_after_lock_wait)
+    reply = outbound.envelope()
+    send_started = outbound.clock.elapsed
+    (result,) = await outbound.sender.accept("frame", reply)
+    assert result.outcome == "sent"
+
+    outbound.clock.elapsed = send_started + 72 * 3600 + 10
+    item = reaction(ts=outbound.clock.now_ms())
+    await dispatcher.on_inbound(item)
+    assert_match(queue, item, reply.id)
+    admit.assert_called_once()
+    admit.reset_mock()
+
+    outbound.clock.elapsed = send_started + 30 + 72 * 3600 + 1
+    await dispatcher.on_inbound(reaction(ts=outbound.clock.now_ms()))
+    admit.assert_not_called()
+    assert queue.empty()
+    assert_no_loss(inbound)

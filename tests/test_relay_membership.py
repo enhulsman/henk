@@ -795,8 +795,8 @@ async def test_outbox_part_wait_remembers_a_pause_that_ended(rig):
         await rig.assert_reply("sent")
 
 
-@pytest.mark.parametrize("age, expected", [(240, "stale"), (239, "sent")])
-async def test_reply_checks_send_age_again_after_bridge_retry_backoff(rig, monkeypatch, age, expected):
+@pytest.mark.parametrize("age, expected", [(240, "sent"), (239, "sent")])
+async def test_reply_age_is_not_checked_again_after_a_bridge_try(rig, monkeypatch, age, expected):
     async with rig.configured():
         assert await rig.membership.startup()
         rig.bridge.send_faults.append(SignalBridgeError("local stub failure"))
@@ -824,3 +824,93 @@ async def test_reply_checks_send_age_again_after_bridge_retry_backoff(rig, monke
         assert [body["ref"] for body in rig.published if body["kind"] == "ack"] == (
             [ident] if sent else []
         )
+
+
+async def test_reply_accepted_before_lost_bridge_response_is_retried_after_age_limit(
+    rig, monkeypatch,
+):
+    async with rig.configured():
+        assert await rig.membership.startup()
+        send = rig.bridge.send
+
+        async def lose_first_response(recipient, text, **kwargs):
+            timestamp = await send(recipient, text, **kwargs)
+            if len(rig.bridge.sends) == 1:
+                raise SignalBridgeError("local stub lost the response")
+            return timestamp
+
+        async def backoff(delay):
+            assert delay == 1
+            assert rig.bridge.sends == [(GROUP_ID, "reply 1")]
+            assert rig.outcomes("out") == []
+            assert rig.published == []
+            rig.clock.now += delay
+
+        monkeypatch.setattr(rig.bridge, "send", lose_first_response)
+        monkeypatch.setattr(rig.adapter, "_sleep", backoff)
+        (result,), ident = await rig.reply(age=240)
+
+        assert (result.outcome, result.ack_published, result.receipt_written) == ("sent", True, True)
+        assert rig.bridge.sends == [(GROUP_ID, "reply 1")] * 2
+        assert [(body["kind"], body["ref"]) for body in rig.published] == [("ack", ident)]
+        rows = [json.loads(line) for line in rig.audit_path.read_text().splitlines()]
+        out = [row for row in rows if row["direction"] == "out"]
+        assert [(row["outcome"], row["parts_sent"]) for row in out] == [("sent", 1)]
+
+
+async def test_reply_expiring_in_membership_wait_after_a_bridge_try_closes_partial(rig, monkeypatch):
+    async with rig.configured():
+        assert await rig.membership.startup()
+        rig.clock.now = 299
+        rig.bridge.send_faults.append(SignalBridgeError("local stub failure"))
+
+        async def expire_roster_during_backoff(delay):
+            assert delay == 1
+            assert rig.group_attempts() == ["reply 1"]
+            rig.clock.now += delay
+            assert not rig.membership.can_send()
+
+        monkeypatch.setattr(rig.adapter, "_sleep", expire_roster_during_backoff)
+        (result,), _ = await rig.reply(age=240)
+
+        assert (result.outcome, result.ack_published, result.receipt_written) == (
+            "partial", False, True,
+        )
+        assert rig.group_attempts() == ["reply 1"]
+        assert rig.bridge.sends == []
+        assert rig.requests == []
+        rows = [json.loads(line) for line in rig.audit_path.read_text().splitlines()]
+        assert [(row["outcome"], row["parts_sent"]) for row in rows] == [("partial", 0)]
+
+
+async def test_reply_still_expires_when_permission_blocks_its_first_bridge_call(rig, monkeypatch):
+    async with rig.configured():
+        assert await rig.membership.startup()
+        rig.clock.now = 299
+        send_relay = rig.adapter.send_relay
+
+        async def expire_roster_before_first_attempt(text, *, check_first_send):
+            def check():
+                rig.clock.now = 300
+                check_first_send()
+
+            return await send_relay(text, check_first_send=check)
+
+        async def restore_permission():
+            assert rig.clock.now == 300
+            assert rig.group_attempts() == []
+            rig.clock.now = 301
+            return ROSTER
+
+        monkeypatch.setattr(rig.adapter, "send_relay", expire_roster_before_first_attempt)
+        monkeypatch.setattr(rig.membership, "_read", restore_permission)
+        (result,), _ = await rig.reply(age=239)
+
+        assert rig.membership.can_send()
+        assert (result.outcome, result.ack_published, result.receipt_written) == (
+            "stale", False, True,
+        )
+        assert rig.group_attempts() == []
+        assert rig.bridge.sends == []
+        assert rig.requests == []
+        assert rig.outcomes("out") == ["stale"]
