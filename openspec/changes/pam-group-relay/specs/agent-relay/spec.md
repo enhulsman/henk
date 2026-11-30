@@ -509,6 +509,10 @@ has begun all the same. The line SHALL be sent once, at the first moment sending
 group is allowed again, unless an authenticated `ack` naming a held message or held reaction
 has ended the period by then.
 
+**Lost answer:** when Signal's answer to the line is lost, Henk cannot tell whether the
+line arrived; he MAY send it again in the same period, which matches the channel's
+at-least-once contract.
+
 #### Scenario: No ack, one line
 - **WHEN** the owner sends a relay message and no ack for it arrives within 60 seconds
 - **THEN** the exact not-answering line is sent to the relay group once, and a `relay` record with direction `notice` exists
