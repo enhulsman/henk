@@ -509,3 +509,207 @@ async def test_scripted_day_has_only_pam_text_and_three_receipted_lines(rig):
             (row["line"], row["outcome"], row["schema_version"]) for row in rig.records("notice")
         ) == [("lost", "sent", 7), ("not_answering", "sent", 7), ("not_passed", "sent", 7)]
         assert rig.bridge.typing == []
+
+
+@pytest.mark.parametrize("backoffs", [(), (1, 2), (1, 2, 4, 8, 16, 30, 30)])
+async def test_silence_refreshes_an_expired_roster_without_traffic(rig, backoffs):
+    async with rig.run(), running(rig.membership.run()):
+        await rig.ack(await rig.publish())
+        await rig.advance(420)
+        assert not rig.membership.can_send()
+        assert rig.reader.calls == [0]
+        rig.assert_not_answering(0)
+
+        read = asyncio.get_running_loop().create_future()
+        rig.reader.script.extend([None] * len(backoffs) + [read])
+        await rig.advance(1)
+        expected_reads = [0, 421]
+        for delay in backoffs:
+            assert rig.reader.calls == expected_reads
+            rig.assert_not_answering(0)
+            await rig.advance(delay - 0.5)
+            assert rig.reader.calls == expected_reads
+            await rig.advance(0.5)
+            expected_reads.append(expected_reads[-1] + delay)
+
+        assert rig.reader.calls == expected_reads
+        rig.assert_not_answering(0)
+        read.set_result(ROSTER)
+        await rig.advance(0)
+        rig.assert_not_answering(1)
+        await rig.advance(31)
+        assert rig.reader.calls == expected_reads
+        rig.assert_not_answering(1)
+
+
+@pytest.mark.parametrize("ack_kind", [None, "text", "reaction"], ids=["recover", "text-ack", "reaction-ack"])
+async def test_failed_not_answering_notice_retries_unless_ack_ends_period(rig, monkeypatch, ack_kind):
+    from henk.channel.signal import SignalBridgeError
+
+    monkeypatch.setattr(rig.adapter, "_sleep", AsyncMock())
+    rig.bridge.send_faults.extend(SignalBridgeError("local stub failure") for _ in range(3))
+
+    async with rig.run():
+        ref = rig.reaction() if ack_kind == "reaction" else await rig.publish()
+        await rig.advance(60)
+        assert rig.presence.in_period
+        assert len(rig.bridge.send_attempts) == 3
+        assert rig.group() == []
+        assert [(row["line"], row["outcome"]) for row in rig.records("notice")] == [
+            ("not_answering", "failed"),
+        ]
+
+        await rig.advance(599)
+        assert len(rig.bridge.send_attempts) == 3
+        if ack_kind is not None:
+            await rig.ack(ref)
+            assert not rig.presence.in_period
+        await rig.advance(1)
+
+        expected = [("not_answering", "failed")]
+        if ack_kind is None:
+            expected.append(("not_answering", "sent"))
+        assert [(row["line"], row["outcome"]) for row in rig.records("notice")] == expected
+        assert rig.group() == ([NOT_ANSWERING] if ack_kind is None else [])
+        assert len(rig.bridge.send_attempts) == (4 if ack_kind is None else 3)
+        await rig.advance(60 if ack_kind == "text" else 601)
+        assert [(row["line"], row["outcome"]) for row in rig.records("notice")] == expected
+        assert rig.presence.in_period is (ack_kind is None)
+
+
+async def test_ack_during_bridge_backoff_cancels_notice_before_membership_check(rig, monkeypatch):
+    from henk.channel.signal import SignalBridgeError
+
+    steps = []
+    retry_wait = asyncio.Event()
+    release_retry = asyncio.Event()
+    send_relay = rig.adapter.send_relay
+    can_send = rig.membership.can_send
+    bridge_send = rig.bridge.send
+
+    async def observed_send(text, *, check_first_send):
+        def check_period():
+            steps.append("period")
+            check_first_send()
+
+        return await send_relay(text, check_first_send=check_period)
+
+    def check_permission():
+        if rig.adapter._send_lock.locked():
+            steps.append("member")
+            asyncio.get_running_loop().call_soon(steps.append, "yield")
+        return can_send()
+
+    async def send(recipient, text, **kwargs):
+        steps.append("bridge")
+        return await bridge_send(recipient, text, **kwargs)
+
+    async def backoff(_delay):
+        retry_wait.set()
+        await release_retry.wait()
+
+    monkeypatch.setattr(rig.adapter, "send_relay", observed_send)
+    monkeypatch.setattr(rig.membership, "can_send", check_permission)
+    monkeypatch.setattr(rig.bridge, "send", send)
+    monkeypatch.setattr(rig.adapter, "_sleep", backoff)
+    rig.bridge.send_faults.append(SignalBridgeError("local stub failure"))
+
+    async with rig.run():
+        ref = await rig.publish()
+        await rig.advance(60)
+        assert retry_wait.is_set()
+        assert steps == ["period", "member", "bridge", "yield"]
+        await rig.ack(ref)
+        assert not rig.presence.in_period
+        release_retry.set()
+        await rig.advance(0)
+
+        assert len(rig.bridge.send_attempts) == 1
+        assert steps == ["period", "member", "bridge", "yield", "period"]
+        rig.assert_not_answering(0)
+
+
+async def test_inflight_ack_shares_held_id_budget_and_evicts_oldest(rig):
+    async with rig.run():
+        refs = [str(uuid4()) for _ in range(500)]
+        channel_ref = rig.adapter._convert(group_text()).channel_ref
+        for ref in refs:
+            rig.presence.published(ref, kind="text", channel_ref=channel_ref)
+        assert rig.presence.held_count == 500
+        await rig.advance(60)
+        rig.assert_not_answering(1)
+
+        held_during_post = []
+
+        async def post(body):
+            held_during_post.append(rig.presence.held_count)
+            await rig.ack(body["id"])
+            held_during_post.append(rig.presence.held_count)
+            return httpx.Response(200)
+
+        rig.on_post = post
+        await rig.publish()
+        rig.on_post = None
+        assert not rig.presence.in_period
+        assert rig.bridge.receipts == [(OWNER, MESSAGE_TS)]
+        assert held_during_post == [499, 499]
+        await rig.advance(421)
+        assert rig.presence.in_period
+
+        await rig.ack(refs[0])
+        assert rig.presence.in_period
+        assert rig.bridge.receipts == [(OWNER, MESSAGE_TS)]
+        await rig.ack(refs[1])
+        assert not rig.presence.in_period
+        assert rig.bridge.receipts == [(OWNER, MESSAGE_TS)] * 2
+        assert [row["outcome"] for row in rig.records("in")] == ["published"]
+
+
+@pytest.mark.parametrize("post_outcome", ["transport-error", "cancelled", "paused"])
+async def test_inflight_ack_confirms_publication_despite_post_outcome(rig, monkeypatch, post_outcome):
+    post_waiting = asyncio.Event()
+    release_post = asyncio.Event()
+    retry_waiting = asyncio.Event()
+    release_retry = asyncio.Event()
+    publisher = None
+
+    async def post(_body):
+        nonlocal publisher
+        publisher = asyncio.current_task()
+        post_waiting.set()
+        await release_post.wait()
+        if post_outcome == "transport-error":
+            rig.clock.now += 600  # A failed POST with no remaining retry window.
+        raise httpx.ReadError("local stub failure")
+
+    async def retry_sleep(_delay):
+        retry_waiting.set()
+        await release_retry.wait()
+
+    async with rig.run():
+        rig.on_post = post
+        if post_outcome == "paused":
+            monkeypatch.setattr(rig.inbound, "_sleep", retry_sleep)
+        await rig.submit()
+        await until(post_waiting.is_set)
+        ref = rig.posts[0]["id"]
+
+        if post_outcome == "paused":
+            release_post.set()
+            await until(retry_waiting.is_set)
+        await rig.ack(ref)
+        if post_outcome == "cancelled":
+            publisher.cancel()
+        elif post_outcome == "paused":
+            await rig.roster(SHARED_ROSTER)
+            assert rig.membership.paused
+            release_retry.set()
+        else:
+            release_post.set()
+
+        await rig.queue.join()
+        assert [row["outcome"] for row in rig.records("in")] == ["published"]
+        assert len(rig.posts) == 1
+        await rig.ack(ref)
+        assert rig.bridge.receipts == [(OWNER, MESSAGE_TS)]
+        assert rig.bridge.ack_attempts == [("receipt", OWNER)]

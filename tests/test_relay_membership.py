@@ -793,3 +793,34 @@ async def test_outbox_part_wait_remembers_a_pause_that_ended(rig):
         assert rig.group_attempts() == []
         assert rig.requests == []
         await rig.assert_reply("sent")
+
+
+@pytest.mark.parametrize("age, expected", [(240, "stale"), (239, "sent")])
+async def test_reply_checks_send_age_again_after_bridge_retry_backoff(rig, monkeypatch, age, expected):
+    async with rig.configured():
+        assert await rig.membership.startup()
+        rig.bridge.send_faults.append(SignalBridgeError("local stub failure"))
+        delays = []
+
+        async def backoff(delay):
+            delays.append(delay)
+            assert rig.group_attempts() == ["reply 1"]
+            assert rig.bridge.sends == []
+            assert not (rig.tmp_path / "seen.json").exists()
+            rig.clock.now += delay
+
+        monkeypatch.setattr(rig.adapter, "_sleep", backoff)
+        (result,), ident = await rig.reply(age=age)
+        sent = expected == "sent"
+        assert delays == [1]
+        assert (result.outcome, result.ack_published, result.receipt_written) == (
+            expected, sent, True,
+        )
+        assert rig.group_attempts() == ["reply 1"] * (2 if sent else 1)
+        assert rig.bridge.sends == ([(GROUP_ID, "reply 1")] if sent else [])
+        assert rig.outcomes("out") == [expected]
+        rows = [json.loads(line) for line in rig.audit_path.read_text().splitlines()]
+        assert [row["parts_sent"] for row in rows if row["direction"] == "out"] == [int(sent)]
+        assert [body["ref"] for body in rig.published if body["kind"] == "ack"] == (
+            [ident] if sent else []
+        )

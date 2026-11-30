@@ -22,6 +22,8 @@ NOT_ANSWERING = "Pam is not answering right now. Your messages wait up to 72 hou
 _MAX_HELD = 500
 _HOLD_SECONDS = MAX_AGE_MS / 1000
 _TEXT_ID_SECONDS = (MAX_AGE_MS + MAX_FUTURE_MS) / 1000
+_NOTICE_RETRY_SECONDS = 600
+_MAX_MEMBER_BACKOFF = 30
 _Kind = Literal["text", "reaction"]
 
 
@@ -48,6 +50,12 @@ class _PublishingText:
     ident: str
     channel_ref: str | None = field(repr=False)
     acknowledged: bool = False
+
+
+@dataclass
+class _PendingNotice:
+    retry_at: float
+    cancelled: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class RelayPresence:
@@ -83,7 +91,7 @@ class RelayPresence:
         self._unanswered = 0
         self._last_life: float | None = None
         self._in_period = False
-        self._pending_notice: object | None = None
+        self._pending_notice: _PendingNotice | None = None
         self._wake = asyncio.Event()
         self._receipt_tasks: set[asyncio.Task[None]] = set()
 
@@ -105,6 +113,8 @@ class RelayPresence:
 
     def begin_text(self, ident: str, channel_ref: str | None) -> None:
         """Expose the serial publisher's in-flight id to the ack callback."""
+        if len(self._held) == _MAX_HELD:
+            self._held.popitem(last=False)
         self._publishing = _PublishingText(ident, channel_ref)
 
     @property
@@ -126,7 +136,7 @@ class RelayPresence:
                 kind, channel_ref if kind == "text" else None,
                 now + _HOLD_SECONDS, now + self._ack_timeout,
             )
-            if len(self._held) > _MAX_HELD:
+            if len(self._held) + (self._publishing is not None) > _MAX_HELD:
                 self._held.popitem(last=False)
         self._wake.set()
 
@@ -147,7 +157,9 @@ class RelayPresence:
             return
         self._last_life = now
         self._in_period = False
-        self._pending_notice = None
+        if self._pending_notice is not None:
+            self._pending_notice.cancelled.set()
+            self._pending_notice = None
         if kind == "text" and ts >= self._latest_text_ts:
             self._unanswered += 1
         if self._acknowledgement is not None and channel_ref is not None:
@@ -182,7 +194,7 @@ class RelayPresence:
                 item.ack_due = None
         if due and not self._in_period:
             self._in_period = True
-            self._pending_notice = object()
+            self._pending_notice = _PendingNotice(retry_at=now)
 
     def _silence_deadline(self) -> float | None:
         if self._unanswered and self._last_life is not None:
@@ -208,14 +220,15 @@ class RelayPresence:
                 now = self._clock()
                 self._advance(now)
                 pending = self._pending_notice
-                if pending is not None:
-                    if self._membership.can_send():
+                if pending is not None and now >= pending.retry_at:
+                    await self._wait_for_notice_membership(pending)
+                    if self._pending_notice is pending:
                         await self._send_notice(pending)
-                    else:
-                        await self._membership.wait_for_send_permission(1.0)
                     continue
 
                 deadline = self._next_deadline()
+                if pending is not None:
+                    deadline = pending.retry_at if deadline is None else min(deadline, pending.retry_at)
                 wait = None if deadline is None else max(0.000001, deadline - now)
                 try:
                     async with asyncio.timeout(wait):
@@ -228,7 +241,28 @@ class RelayPresence:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _send_notice(self, pending: object) -> None:
+    async def _wait_for_notice_membership(self, pending: _PendingNotice) -> None:
+        membership = self._membership
+        backoff = 1.0
+        while not pending.cancelled.is_set() and not membership.can_send():
+            await membership.check()
+            if pending.cancelled.is_set() or membership.can_send():
+                return
+            waiters = (
+                asyncio.create_task(membership.wait_for_send_permission(backoff)),
+                asyncio.create_task(pending.cancelled.wait()),
+            )
+            try:
+                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in waiters:
+                    task.cancel()
+                await asyncio.gather(*waiters, return_exceptions=True)
+            # Keep expiring held metadata while a notice waits for permission.
+            self._advance(self._clock())
+            backoff = min(2 * backoff, _MAX_MEMBER_BACKOFF)
+
+    async def _send_notice(self, pending: _PendingNotice) -> None:
         def check_period() -> None:
             if self._pending_notice is not pending:
                 raise _NoticeCancelled
@@ -241,11 +275,15 @@ class RelayPresence:
             return
         except Exception:
             outcome = SendOutcome.FAILED
+        delivered = outcome is SendOutcome.DELIVERED
         if self._pending_notice is pending:
-            self._pending_notice = None
-        if outcome is not SendOutcome.DELIVERED:
+            if delivered:
+                self._pending_notice = None
+            else:
+                pending.retry_at = self._clock() + _NOTICE_RETRY_SECONDS
+        if not delivered:
             logger.warning("inbound Pam relay notice failed (not_answering)")
         self._receipts.notice(
             line="not_answering",
-            outcome="sent" if outcome is SendOutcome.DELIVERED else "failed",
+            outcome="sent" if delivered else "failed",
         )

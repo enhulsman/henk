@@ -374,7 +374,7 @@ class SignalAdapter:
         extra = {"styled": True} if styled else {}
         attempt = 0
         while True:
-            if attempt == 0 and check_first_send is not None:
+            if check_first_send is not None:
                 check_first_send()
             if to_relay:
                 membership = self._relay_membership
