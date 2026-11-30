@@ -46,8 +46,9 @@ class _Held:
 
 
 @dataclass
-class _PublishingText:
-    ident: str
+class _Publishing:
+    ident: str = field(repr=False)
+    kind: _Kind
     channel_ref: str | None = field(repr=False)
     acknowledged: bool = False
 
@@ -85,7 +86,7 @@ class RelayPresence:
         self._silence_seconds = silence_minutes * 60
         self._clock = clock
         self._held: OrderedDict[str, _Held] = OrderedDict()
-        self._publishing: _PublishingText | None = None
+        self._publishing: _Publishing | None = None
         self._text_ids: OrderedDict[str, float] = OrderedDict()
         self._latest_text_ts = -1
         self._unanswered = 0
@@ -111,21 +112,21 @@ class RelayPresence:
     def held_count(self) -> int:
         return len(self._held)
 
-    def begin_text(self, ident: str, channel_ref: str | None) -> None:
+    def begin_publish(self, ident: str, *, kind: _Kind, channel_ref: str | None) -> None:
         """Expose the serial publisher's in-flight id to the ack callback."""
         if len(self._held) == _MAX_HELD:
             self._held.popitem(last=False)
-        self._publishing = _PublishingText(ident, channel_ref)
+        self._publishing = _Publishing(ident, kind, channel_ref if kind == "text" else None)
 
     @property
-    def publishing_text_acknowledged(self) -> bool:
+    def publishing_acknowledged(self) -> bool:
         """An authenticated ack also confirms acceptance when the POST response is lost."""
         return self._publishing is not None and self._publishing.acknowledged
 
-    def finish_text(self, *, published: bool) -> None:
+    def finish_publish(self, *, published: bool) -> None:
         item, self._publishing = self._publishing, None
         if published and item is not None and not item.acknowledged:
-            self.published(item.ident, kind="text", channel_ref=item.channel_ref)
+            self.published(item.ident, kind=item.kind, channel_ref=item.channel_ref)
 
     def published(self, ident: str, *, kind: _Kind, channel_ref: str | None = None) -> None:
         """Hold only metadata after publication. Reactions have no read reference."""
@@ -152,7 +153,7 @@ class RelayPresence:
         elif publishing is not None and publishing.ident == ref and not publishing.acknowledged:
             self._advance(now)
             publishing.acknowledged = True
-            kind, channel_ref = "text", publishing.channel_ref
+            kind, channel_ref = publishing.kind, publishing.channel_ref
         else:
             return
         self._last_life = now

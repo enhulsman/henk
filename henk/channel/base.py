@@ -150,7 +150,7 @@ class RelayReaction:
 
     emoji: str = field(repr=False)
     timestamp: int
-    target_ref: str
+    target_ref: str = field(repr=False)
 
 
 @dataclass(frozen=True)

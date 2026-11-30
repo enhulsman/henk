@@ -423,3 +423,91 @@ async def test_fixed_line_send_does_not_open_hold_or_add_a_reference(
     queue.put_nowait.assert_not_called()
     assert [record["outcome"] for record in inbound.records("in")] == ["not_relayed"]
     assert_isolated(owner, caplog)
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["live", "reopened"])
+async def test_reaction_window_starts_before_the_delayed_bridge_response(
+    outbound, inbound, wire, monkeypatch, restart,
+):
+    send_started = outbound.clock.elapsed
+    async with sending(outbound, monkeypatch) as (reply, task, release):
+        outbound.clock.elapsed = send_started + 5
+        release.set()
+        (result,) = await asyncio.wait_for(task, BOUND)
+    assert result.outcome == "sent"
+    if restart:
+        outbound.restart()
+    dispatcher, _ = wire()
+    queue = dispatcher.relay_queue
+    queue.put_nowait = Mock(wraps=queue.put_nowait)
+
+    item = reaction()
+    outbound.clock.elapsed = send_started + 72 * 3600 - 1
+    await dispatcher.on_inbound(item)
+    assert_match(queue, item, reply.id)
+    queue.put_nowait.reset_mock()
+
+    outbound.clock.elapsed = send_started + 72 * 3600 + 1
+    await dispatcher.on_inbound(item)
+    queue.put_nowait.assert_not_called()
+    assert_no_loss(inbound)
+
+
+async def test_held_admission_error_preserves_delivery_and_settles_the_next_reaction(
+    outbound, inbound, route, monkeypatch, caplog,
+):
+    dispatcher, _ = route
+    admit = dispatcher.admit_relay
+    first, second = reaction(ts=1), reaction(ts=2)
+
+    async with sending(outbound, monkeypatch) as (reply, task, release):
+        def admit_after_send(match, arrived_at):
+            if match.reaction == first:
+                raise RuntimeError(f"{first.emoji} {first.target_ref} {reply.text} {reply.id}")
+            admit(match, arrived_at)
+
+        monkeypatch.setattr(dispatcher, "admit_relay", admit_after_send)
+        await dispatcher.on_inbound(first)
+        await dispatcher.on_inbound(second)
+        assert dispatcher.relay_queue.empty()
+        release.set()
+        (result,) = await asyncio.wait_for(task, BOUND)
+
+    assert (result.outcome, result.ack_published, result.receipt_written) == ("sent", True, True)
+    assert outbound.seen()[reply.id] == {
+        "outcome": "sent", "closed_at": outbound.clock.time(), "sent_refs": {"1": REF},
+    }
+    (ack,) = outbound.acks
+    assert (ack.kind, ack.ref) == ("ack", reply.id)
+    (receipt,) = outbound.audit()
+    assert (receipt["outcome"], receipt["parts_sent"], receipt["ack_published"]) == ("sent", 1, True)
+    assert len(outbound.guard._sent_at) == 1
+    assert_match(dispatcher.relay_queue, second, reply.id)
+    assert dispatcher.relay_queue.empty()
+    assert_no_loss(inbound)
+    (record,) = [r for r in caplog.records if r.name == "henk.relay.outbound"]
+    assert "RuntimeError" in record.getMessage()
+    assert record.exc_info is None
+    for private in (first.emoji, first.target_ref, reply.text, reply.id):
+        assert private not in caplog.text
+
+
+async def test_reaction_and_its_wrappers_hide_the_emoji_and_target_reference(
+    outbound, route, monkeypatch,
+):
+    dispatcher, _ = route
+    queue = dispatcher.relay_queue
+    item = reaction()
+    async with sending(outbound, monkeypatch) as (reply, task, release):
+        await dispatcher.on_inbound(item)
+        (held,) = outbound.sender._held_reactions
+        release.set()
+        await asyncio.wait_for(task, BOUND)
+    matched = queue.get_nowait()
+    queue.task_done()
+    assert (matched.reaction, matched.ref) == (item, reply.id)
+
+    for value in (item, matched, held):
+        for rendered in (repr(value), str(value)):
+            assert item.emoji not in rendered
+            assert item.target_ref not in rendered

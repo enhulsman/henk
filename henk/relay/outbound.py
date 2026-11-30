@@ -238,7 +238,10 @@ class OutboundRelay:
             if match is None:
                 _LOG.info("dropped relay reaction with no matching outbox message")
             else:
-                held.admit(match, held.arrived_at)
+                try:
+                    held.admit(match, held.arrived_at)
+                except Exception as exc:
+                    _LOG.warning("held Pam relay reaction admission failed (%s)", type(exc).__name__)
 
     @property
     def next_deadline(self) -> float | None:
@@ -439,13 +442,25 @@ class OutboundRelay:
         self, ident: str, text: str, index: str, sent_parts: dict[str, tuple[str, float]],
         freshness_check: Callable[[], None] | None,
     ) -> SendOutcome:
+        sent_at: float | None = None
+
+        def check_send() -> None:
+            nonlocal sent_at
+            if freshness_check is not None:
+                freshness_check()
+            # Use the first attempt. A retry can follow an accepted send whose response was lost.
+            if sent_at is None:
+                sent_at = self._wall_clock()
+
         self._send_in_flight = True
         try:
+            started_at = self._wall_clock()
             delivery, reference = await self._channel.send_relay(
-                text, check_first_send=freshness_check,
+                text, check_first_send=check_send,
             )
             if reference is not None:
-                sent_at = self._wall_clock()
+                if sent_at is None:
+                    sent_at = started_at
                 self._reaction_refs[reference] = ident, sent_at
                 sent_parts[index] = reference, sent_at
             return delivery

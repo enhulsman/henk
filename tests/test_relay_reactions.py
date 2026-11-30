@@ -556,3 +556,71 @@ async def test_published_reaction_is_held_and_its_verified_ack_ends_the_presence
         assert rig.presence.held_count == 0 and rig.presence.last_life == 61
         assert rig.presence.unanswered == 0
     rig.assert_isolated()
+
+
+@pytest.mark.parametrize("settlement", ["returned", "failed", "cancelled", "paused", "open-period"])
+async def test_verified_reaction_ack_while_the_inbox_post_is_in_flight(rig, settlement):
+    reply, target = await rig.send_reply()
+    await rig.presence.on_text(reply.id, reply.ts)
+    if settlement == "open-period":
+        rig.presence.published(str(uuid4()), kind="reaction")
+        rig.clock.elapsed = 61
+        async with running(rig.presence.run()):
+            await until(lambda: rig.group() == [reply.text, NOT_ANSWERING])
+            assert rig.presence.in_period
+
+    prior_group, prior_notices = rig.group(), rig.records("notice")
+    prior_life, prior_unanswered = rig.presence.last_life, rig.presence.unanswered
+    prior_held_count = rig.presence.held_count
+    prior_request_count = len(rig.requests)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_post(request, payload):
+        assert payload["kind"] == "reaction"
+        started.set()
+        await release.wait()
+        if settlement in ("failed", "paused"):
+            raise httpx.ConnectError("scripted refusal", request=request)
+
+    rig.on_post = hold_post
+    async with (
+        rig.subscribe() as stream,
+        running(rig.inbound.run(rig.queue)) as worker,
+        asyncio.timeout(2),
+    ):
+        await rig.react(target)
+        await started.wait()
+        reaction = rig.verified(rig.requests[-1][1])
+        rig.clock.elapsed += 3
+        ack_at = rig.clock.elapsed
+        await stream.feed(build_envelope(OUTBOX, KEY, ts=rig.ts, kind="ack", ref=reaction.id))
+        assert rig.records("in") == [] and not release.is_set()
+        life_at_ack = rig.presence.last_life
+        period_at_ack = rig.presence.in_period
+
+        if settlement == "cancelled":
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+        else:
+            if settlement == "paused":
+                assert await rig.roster(SHARED_ROSTER) == "paused"
+            release.set()
+            await rig.queue.join()
+
+    assert rig.records("in") == [reaction_record("published", reply.id, reaction.id)]
+    assert len(rig.requests) == prior_request_count + 1
+    if settlement == "paused":
+        assert await rig.roster(ROSTER) == "allowed"
+    rig.clock.elapsed += 61
+    async with running(rig.presence.run()):
+        await asyncio.sleep(0)
+        assert rig.group() == prior_group
+        assert rig.records("notice") == prior_notices
+        assert not rig.presence.in_period
+
+    assert not period_at_ack
+    assert life_at_ack == rig.presence.last_life == ack_at != prior_life
+    assert rig.presence.unanswered == prior_unanswered
+    assert rig.presence.held_count == prior_held_count
+    rig.assert_isolated()
