@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from contextlib import aclosing, nullcontext
 from typing import TYPE_CHECKING, AsyncIterator, Awaitable, Callable, Protocol, TypeVar
 
 from henk.channel.base import (
@@ -200,10 +201,12 @@ class SignalAdapter:
         attempt = 0
         while True:
             try:
-                async for envelope in self._bridge.receive():
-                    message = self._convert(envelope)
-                    if message is not None:
-                        yield message
+                stream = self._bridge.receive()
+                async with aclosing(stream) if hasattr(stream, "aclose") else nullcontext(stream):
+                    async for envelope in stream:
+                        message = self._convert(envelope)
+                        if message is not None:
+                            yield message
             except SignalBridgeError as exc:
                 # Grow the backoff per consecutive error. We deliberately do NOT
                 # reset on every yielded envelope: a bridge that flaps (one
@@ -238,9 +241,12 @@ class SignalAdapter:
         )
         return outcome
 
-    async def read_relay_members(self) -> frozenset[str] | None:
+    async def read_relay_members(
+        self, relay: RelayConfig | None = None,
+    ) -> frozenset[str] | None:
         """Return the configured group's verified, normalized identities.
 
+        Startup can supply the relay configuration before enabling conversion.
         Owner probe 7.5 must confirm the bridge endpoint, group ID form and
         identity translation before a roster can be trusted.
         """
@@ -249,6 +255,13 @@ class SignalAdapter:
     def attach_relay_membership(self, membership: RelayMembership) -> None:
         """Bind the membership shared by the relay workers before starting them."""
         self._relay_membership = membership
+
+    def activate_relay(self, relay: RelayConfig, membership: RelayMembership) -> None:
+        """Enable the checked relay on the adapter already receiving owner DMs."""
+        if not membership.startup_passed:
+            raise ValueError("Pam relay startup check did not pass")
+        self.attach_relay_membership(membership)
+        self._relay = relay
 
     async def send_relay(
         self, text: str, *, check_first_send: Callable[[], None] | None = None,

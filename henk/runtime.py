@@ -8,9 +8,12 @@ connecting anything.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
+from collections.abc import Awaitable, Callable
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -21,25 +24,32 @@ from henk.agent.maintenance import MaintenanceNote
 from henk.agent.recall import MemoryRecall
 from henk.agent.sdk_session import SdkSessionFactory
 from henk.agent.session import CHAT_PROFILE, EVENT_PROFILE
-from henk.app import App, Dispatcher
+from henk.app import AdmitReaction, App, Dispatcher, ReactionLookup
 from henk.audit import (
     AuditLog,
     CalendarReceipts,
     HoldReceipts,
     MutationReceipts,
+    RelayReceipts,
     ReminderReceipts,
     read_audit_records,
 )
 from henk.calendar.windows import MaintenanceWindows
 from henk.channel.acknowledge import OwnerAcknowledgement
 from henk.channel.allowlist import AllowlistFilter
-from henk.channel.base import ChannelAdapter, SendOutcome
+from henk.channel.base import (
+    ChannelAdapter,
+    NotRelayable,
+    RelayMembershipChanged,
+    RelayReaction,
+    SendOutcome,
+)
 from henk.channel.signal import (
     TYPING_REFRESH_SECONDS,
     SignalAdapter,
     SignalCliRestBridge,
 )
-from henk.config import GOOGLE_CALENDAR_KEY_ENV, PAM_RELAY_HMAC_KEY_ENV, Config
+from henk.config import GOOGLE_CALENDAR_KEY_ENV, PAM_RELAY_HMAC_KEY_ENV, Config, RelayConfig
 from henk.events.checkpoint import OffsetCheckpoint
 from henk.events.coordinator import EventCoordinator
 from henk.events.holds import HoldLedger
@@ -52,6 +62,18 @@ from henk.events.intake import (
 from henk.events.pipeline import EventPipeline, PipelineConfig
 from henk.events.release import HoldReleaser
 from henk.gate.approval import ApprovalGate
+from henk.relay.envelope import OUTBOX, EnvelopeReceiver
+from henk.relay.guard import RunawayGuard
+from henk.relay.inbound import InboundRelay
+from henk.relay.membership import RelayMembership
+from henk.relay.outbound import (
+    OutboundReceiptError,
+    OutboundRelay,
+    OutboxCheckpointError,
+    OutboxSubscriber,
+    SeenStateError,
+)
+from henk.relay.presence import RelayPresence
 from henk.reminders.note import DeliveredReminderNote
 from henk.reminders.scheduler import ReminderScheduler
 from henk.reminders.timeparse import TimeResolver
@@ -387,9 +409,179 @@ def build_runtime(config: Config) -> tuple[App, httpx.AsyncClient]:
             scheduler=scheduler,
             windows=windows,
             releaser=releaser,
+            relay=(
+                _PamRelay(config, config.signal.relays[0], client, adapter, dispatcher, audit,
+                          acknowledgement)
+                if config.signal.relays
+                else None
+            ),
         ),
         client,
     )
+
+
+class _PamDispatch:
+    """The synchronous relay callbacks installed on the live dispatcher."""
+
+    def __init__(self, inbound: InboundRelay, outbound: OutboundRelay) -> None:
+        self._inbound = inbound
+        self._outbound = outbound
+        self.receipts = inbound.receipts
+
+    def membership_changed(self, item: RelayMembershipChanged) -> None:
+        self._inbound.membership_changed(item)
+
+    def not_relayable(self, item: NotRelayable) -> None:
+        self._inbound.not_relayable(item)
+
+    def lookup_reaction(
+        self, item: RelayReaction, *, arrived_at: float, admit: AdmitReaction,
+    ) -> ReactionLookup:
+        return self._outbound.lookup_reaction(item, arrived_at=arrived_at, admit=admit)
+
+
+class _PamRelay:
+    """Probe, activate and stop the relay independently of the direct path."""
+
+    def __init__(
+        self,
+        config: Config,
+        settings: RelayConfig,
+        client: httpx.AsyncClient,
+        adapter: SignalAdapter,
+        dispatcher: Dispatcher,
+        audit: AuditLog,
+        acknowledgement: OwnerAcknowledgement | None,
+    ) -> None:
+        self._config = config
+        self._settings = settings
+        self._client = client
+        self._adapter = adapter
+        self._dispatcher = dispatcher
+        self._audit = audit
+        self._acknowledgement = acknowledgement
+
+    async def _alert(self, text: str) -> None:
+        ntfy = self._config.ntfy
+        token = self._config.secrets.ntfy_token
+        response = await self._client.post(
+            f"{ntfy.base_url.rstrip('/')}/{ntfy.topic}",
+            content=text.encode("utf-8"),
+            headers={"Authorization": f"Bearer {token}"} if token else {},
+            timeout=ntfy.timeout_seconds,
+            follow_redirects=False,
+        )
+        response.raise_for_status()
+
+    async def run(self) -> None:
+        config = self._config
+        settings = self._settings
+        adapter = self._adapter
+        membership = RelayMembership(
+            settings.members,
+            account=config.signal.account,
+            read=partial(adapter.read_relay_members, settings),
+            alert=self._alert,
+        )
+        try:
+            if await membership.startup():
+                await self._run_checked(membership)
+        finally:
+            # A mismatch can schedule an alert during startup, before the
+            # membership worker that normally awaits those alerts has run.
+            await asyncio.gather(*membership._alert_tasks, return_exceptions=True)
+
+    async def _run_checked(self, membership: RelayMembership) -> None:
+        config = self._config
+        settings = self._settings
+        adapter = self._adapter
+        dispatcher = self._dispatcher
+        key = config.secrets.pam_relay_hmac_key
+        if key is None:
+            raise ValueError("missing Pam relay key")
+
+        base_url = config.ntfy.base_url
+        token = config.secrets.ntfy_token
+        timeout = config.ntfy.timeout_seconds
+        state_dir = Path(config.audit.path).parent
+        receipts = RelayReceipts(self._audit)
+        presence = RelayPresence(
+            adapter, receipts,
+            acknowledgement=self._acknowledgement,
+            membership=membership,
+            ack_timeout_seconds=settings.ack_timeout_seconds,
+            silence_minutes=settings.silence_minutes,
+        )
+        guard = RunawayGuard(settings.guard_max_envelopes, settings.guard_window_minutes,
+                             alert=self._alert)
+        outbound = OutboundRelay(
+            self._client, adapter, guard, seen_path=state_dir / "pam-relay-seen.json",
+            receipts=receipts, base_url=base_url, token=token, key=key,
+            timeout=timeout, membership=membership,
+        )
+        liveness_deadline = config.events.liveness_deadline_seconds
+        subscriber = OutboxSubscriber(
+            outbound, EnvelopeReceiver(key, self._alert),
+            OffsetCheckpoint(state_dir / "pam-outbox-offset"),
+            base_url=base_url, token=token,
+            stream=NtfyEventStream(
+                base_url, OUTBOX, token=token,
+                read_timeout=liveness_deadline * _READ_TIMEOUT_MULTIPLE,
+            ),
+            on_ack=presence.on_ack, on_text=presence.on_text,
+            liveness_deadline=liveness_deadline,
+        )
+        inbound = InboundRelay(
+            self._client, adapter, base_url=base_url, token=token, key=key,
+            audit=self._audit, timeout=timeout, membership=membership, presence=presence,
+        )
+
+        # The next Signal frame can now use the restored reaction references.
+        # Install both ends without yielding to the receive loop.
+        dispatcher.attach_relay(_PamDispatch(inbound, outbound))
+        adapter.activate_relay(settings, membership)
+        queue = dispatcher.relay_queue
+        workers = (
+            asyncio.create_task(_supervise_relay(partial(inbound.run, queue))),
+            asyncio.create_task(_supervise_relay(
+                subscriber.run,
+                retry_on=(SeenStateError, OutboxCheckpointError, OutboundReceiptError),
+            )),
+            asyncio.create_task(_supervise_relay(presence.run)),
+        )
+        member_worker = asyncio.create_task(_supervise_relay(membership.run))
+        try:
+            await asyncio.wait((*workers, member_worker))
+        finally:
+            try:
+                for worker in workers:
+                    worker.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                # App has closed intake. This also covers cancellation before
+                # InboundRelay.run reached its own cleanup.
+                inbound.shutdown(queue)
+                await asyncio.gather(*inbound._notice_tasks.values())
+            finally:
+                member_worker.cancel()
+                await asyncio.gather(member_worker, return_exceptions=True)
+
+
+async def _supervise_relay(
+    run: Callable[[], Awaitable[None]],
+    *,
+    retry_on: tuple[type[Exception], ...] = (Exception,),
+) -> None:
+    delay = 1.0
+    while True:
+        try:
+            await run()
+            return
+        except Exception as error:
+            logger.error("Pam relay worker failed (%s)", type(error).__name__)
+            if not isinstance(error, retry_on):
+                return
+        await asyncio.sleep(delay)
+        delay = min(2 * delay, 30.0)
 
 
 def _maintenance_note(

@@ -27,6 +27,7 @@ import asyncio
 import logging
 from collections import deque
 from collections.abc import Callable
+from contextlib import aclosing, nullcontext
 from dataclasses import dataclass
 from time import monotonic
 from typing import Literal, Protocol
@@ -143,6 +144,10 @@ class Dispatcher:
         self._relay = relay
         self.relay_queue = RelayQueue(_RELAY_QUEUE_LIMIT)
 
+    def attach_relay(self, relay: RelayDispatch) -> None:
+        """Install the relay before the adapter starts producing relay items."""
+        self._relay = relay
+
     async def on_inbound(self, message: InboundMessage | InboundReaction | _RelayItem) -> None:
         if isinstance(message, _RelayItem):
             self._dispatch_relay(message)
@@ -246,6 +251,7 @@ class App:
         scheduler: "_Runnable | None" = None,
         windows: "_Runnable | None" = None,
         releaser: "_Runnable | None" = None,
+        relay: "_Runnable | None" = None,
     ) -> None:
         self._adapter = adapter
         self._dispatcher = dispatcher
@@ -256,6 +262,7 @@ class App:
         # runs (D6: before intake starts); its task only refreshes it.
         self._windows = windows
         self._releaser = releaser
+        self._relay = relay
 
     async def run(self) -> None:
         tasks = [asyncio.create_task(self._core.run())]
@@ -267,9 +274,13 @@ class App:
         ):
             if background is not None:
                 tasks.append(asyncio.create_task(background.run()))
+        if self._relay is not None:
+            tasks.append(asyncio.create_task(self._run_relay(self._relay)))
         try:
-            async for message in self._adapter.messages():
-                await self._dispatcher.on_inbound(message)
+            messages = self._adapter.messages()
+            async with aclosing(messages) if hasattr(messages, "aclose") else nullcontext(messages):
+                async for message in messages:
+                    await self._dispatcher.on_inbound(message)
         finally:
             for task in tasks:
                 task.cancel()
@@ -288,6 +299,12 @@ class App:
                         "a background task ended with an error", exc_info=True
                     )
             await self._core.aclose()
+
+    async def _run_relay(self, relay: _Runnable) -> None:
+        try:
+            await relay.run()
+        except Exception as error:
+            logger.error("Pam relay stopped (%s)", type(error).__name__)
 
 
 class _Runnable:
