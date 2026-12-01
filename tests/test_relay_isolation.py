@@ -413,7 +413,7 @@ async def test_outbox_discard_never_attempts_audit(relay_local, caplog, cause):
         await rig.checkpointed(ntfy_id)
         assert f"Pam relay discard ({cause})" in caplog.messages
         assert [(request.method, str(request.url)) for request in rig.requests] == [
-            ("GET", f"{BROKER}/pam-outbox/json?since={int(rig.outbox_clock)}"),
+            ("GET", f"{BROKER}/pam-outbox/json?since={int(rig.outbox_clock) - 300}"),
             ("POST", f"{BROKER}/{NOTIFY}"),
         ]
         [alert] = rig.at(f"/{NOTIFY}")
@@ -653,3 +653,139 @@ def test_logical_sqlite_scan_detects_sent_reference(tmp_path, column_type):
         assert_absent(path.read_bytes(), (SENT_REF,), "raw database bytes")
     with pytest.raises(AssertionError, match=r"SQLite scratch:sample data.sent value"):
         assert_sqlite_reference_absent(tmp_path, SENT_REF)
+
+
+def _set_relay_test_proxies(monkeypatch):
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.delenv(name.lower(), raising=False)
+        monkeypatch.setenv(name, "http://proxy.invalid:3128")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _observe_real_clients(monkeypatch):
+    clients = []
+    init = httpx.AsyncClient.__init__
+
+    def observe_init(client, *args, **kwargs):
+        init(client, *args, **kwargs)
+        clients.append(client)
+
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", observe_init)
+    return clients
+
+
+def _proxy_test_runtime(tmp_path, enabled):
+    raw = _minimal_raw(OWNER)
+    raw["signal"]["relays"] = [_relay()] if enabled else []
+    raw["endpoints"]["ntfy"] = {"base_url": BROKER, "topic": NOTIFY}
+    raw["audit"] = {"path": str(tmp_path / "audit.jsonl")}
+    raw["store"] = {"path": str(tmp_path / "store.db")}
+    raw["events"] = {"enabled": False}
+    return runtime.build_runtime(Config.from_dict(raw, env={KEY_ENV: KEY_HEX}))
+
+
+@pytest.mark.parametrize("exit_path", ["active", "unknown-group", "cancelled-probe", "seed-failed"])
+async def test_runtime_relay_clients_bypass_proxies_and_close(tmp_path, monkeypatch, caplog, exit_path):
+    from tests.test_relay_wiring import LocalSignal
+
+    _set_relay_test_proxies(monkeypatch)
+    clients = _observe_real_clients(monkeypatch)
+    selected_clients = []
+    select_transport = httpx.AsyncClient._transport_for_url
+    probe_started = asyncio.Event()
+    frames = asyncio.Queue()
+
+    def observe_selection(client, url):
+        selected_clients.append((url.path, client))
+        return select_transport(client, url)
+
+    async def local_response(transport, request):
+        if request.url.path == "/pam-outbox/json":
+            return httpx.Response(200, stream=OutboxStream(frames))
+        if request.url.path == "/henk-events/json":
+            return httpx.Response(200, text='{"event":"open"}\n')
+        assert request.url.path == "/fixed-notify"
+        return httpx.Response(200)
+
+    async def roster(adapter, *args):
+        probe_started.set()
+        if exit_path == "cancelled-probe":
+            await asyncio.Future()
+        if exit_path == "unknown-group":
+            return None
+        return frozenset({OWNER, ACCOUNT})
+
+    monkeypatch.setattr(httpx.AsyncClient, "_transport_for_url", observe_selection)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", local_response)
+    monkeypatch.setattr(runtime, "SignalCliRestBridge", lambda *args, **kwargs: LocalSignal())
+    monkeypatch.setattr(runtime.SignalAdapter, "read_relay_members", roster)
+    if exit_path == "seed-failed":
+        (tmp_path / "pam-outbox-offset").touch()
+
+    app, shared = _proxy_test_runtime(tmp_path, enabled=True)
+    inbox = httpx.URL(f"{BROKER}/pam-inbox")
+    outbox = httpx.URL(f"{BROKER}/pam-outbox/json")
+    async with shared:
+        task = asyncio.create_task(app.run())
+        try:
+            await asyncio.wait_for(probe_started.wait(), 4)
+            assert select_transport(shared, inbox) is not shared._transport
+            if exit_path == "active":
+                await eventually(lambda: any(path == outbox.path for path, _ in selected_clients))
+                assert len(clients) == 3
+                relay = app._dispatcher._relay
+                publisher = relay._inbound._client
+                assert relay._outbound._client is publisher
+                assert publisher is not shared
+                assert select_transport(publisher, inbox) is publisher._transport
+                [(path, subscriber)] = [
+                    entry for entry in selected_clients if entry[0] == outbox.path
+                ]
+                assert select_transport(subscriber, outbox) is subscriber._transport
+
+                normal = runtime.NtfyEventStream(BROKER, "henk-events")
+                assert [frame async for frame in normal.subscribe(None)] == [{"event": "open"}]
+                path, normal_client = selected_clients[-1]
+                assert path == "/henk-events/json"
+                assert select_transport(normal_client, httpx.URL(f"{BROKER}{path}")) is not (
+                    normal_client._transport
+                )
+            elif exit_path == "unknown-group":
+                await eventually(lambda: any(path == "/fixed-notify" for path, _ in selected_clients))
+                assert len(clients) == 2
+                await eventually(lambda: clients[1].is_closed)
+            elif exit_path == "seed-failed":
+                await eventually(lambda: "OutboxCheckpointError" in caplog.text)
+                assert len(clients) == 2 and clients[1].is_closed
+            else:
+                assert len(clients) == 2 and not clients[1].is_closed
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 4)
+        assert all(client.is_closed for client in clients[1:])
+        assert not shared.is_closed
+
+
+async def test_runtime_without_relay_builds_only_the_shared_tool_client(tmp_path, monkeypatch):
+    from tests.test_relay_wiring import LocalSignal
+
+    _set_relay_test_proxies(monkeypatch)
+    clients = _observe_real_clients(monkeypatch)
+    bridge = LocalSignal()
+    monkeypatch.setattr(runtime, "SignalCliRestBridge", lambda *args, **kwargs: bridge)
+    app, shared = _proxy_test_runtime(tmp_path, enabled=False)
+    async with shared:
+        task = asyncio.create_task(app.run())
+        try:
+            await asyncio.sleep(0)
+            assert app._relay is None
+            assert clients == [shared]
+            url = httpx.URL(f"{BROKER}/pam-inbox")
+            assert shared._transport_for_url(url) is not shared._transport
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 4)
+    assert clients == [shared]

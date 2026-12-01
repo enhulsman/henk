@@ -477,15 +477,18 @@ class _PamRelay:
 
     async def run(self) -> None:
         membership = self._membership
-        try:
-            if await membership.startup():
-                await self._run_checked(membership)
-        finally:
-            # A mismatch can schedule an alert during startup, before the
-            # membership worker that normally awaits those alerts has run.
-            await asyncio.gather(*membership._alert_tasks, return_exceptions=True)
+        async with httpx.AsyncClient(trust_env=False) as relay_client:
+            try:
+                if await membership.startup():
+                    await self._run_checked(membership, relay_client)
+            finally:
+                # A mismatch can schedule an alert during startup, before the
+                # membership worker that normally awaits those alerts has run.
+                await asyncio.gather(*membership._alert_tasks, return_exceptions=True)
 
-    async def _run_checked(self, membership: RelayMembership) -> None:
+    async def _run_checked(
+        self, membership: RelayMembership, relay_client: httpx.AsyncClient,
+    ) -> None:
         config = self._config
         settings = self._settings
         adapter = self._adapter
@@ -509,21 +512,12 @@ class _PamRelay:
         guard = RunawayGuard(settings.guard_max_envelopes, settings.guard_window_minutes,
                              alert=self._alert)
         outbound = OutboundRelay(
-            self._client, adapter, guard, seen_path=state_dir / "pam-relay-seen.json",
+            relay_client, adapter, guard, seen_path=state_dir / "pam-relay-seen.json",
             receipts=receipts, base_url=base_url, token=token, key=key,
             timeout=timeout, membership=membership,
         )
         liveness_deadline = config.events.liveness_deadline_seconds
-        offset_path = state_dir / "pam-outbox-offset"
-        checkpoint = OffsetCheckpoint(offset_path)
-
-        def seed_checkpoint(position: str) -> bool:
-            # A blank or unreadable checkpoint must not be replaced at startup.
-            try:
-                offset_path.lstat()
-            except FileNotFoundError:
-                return checkpoint.write(position)
-            return False
+        checkpoint = OffsetCheckpoint(state_dir / "pam-outbox-offset")
 
         subscriber = OutboxSubscriber(
             outbound, EnvelopeReceiver(key, self._alert),
@@ -532,13 +526,14 @@ class _PamRelay:
             stream=NtfyEventStream(
                 base_url, OUTBOX, token=token,
                 read_timeout=liveness_deadline * _READ_TIMEOUT_MULTIPLE,
+                trust_env=False,
             ),
             on_ack=presence.on_ack, on_text=presence.on_text,
-            seed_checkpoint=seed_checkpoint,
+            seed_checkpoint=checkpoint.seed,
             liveness_deadline=liveness_deadline,
         )
         inbound = InboundRelay(
-            self._client, adapter, base_url=base_url, token=token, key=key,
+            relay_client, adapter, base_url=base_url, token=token, key=key,
             audit=self._audit, timeout=timeout, membership=membership, presence=presence,
         )
 

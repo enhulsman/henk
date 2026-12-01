@@ -607,3 +607,149 @@ def test_startup_pins_transport_loggers_to_warning_under_debug(monkeypatch, capl
     assert logging.getLogger().getEffectiveLevel() == logging.DEBUG
     for name in transport_loggers:
         assert logging.getLogger(name).level == logging.WARNING, name
+
+
+PLAIN_TOPIC_KEYS = ("events.events_topic", "events.handoffs_topic", "sessions.topic")
+VALID_TOPIC_VALUES = ("henk-events", "Henk_Events-2", " henk-events ", "henk-events, henk-other")
+
+
+def _plain_topic_error(key, topic):
+    return (
+        f"{key} ({topic}) is not a plain ntfy topic name — use letters, digits, "
+        "- and _ only while signal.relays is set"
+    )
+
+
+@pytest.mark.parametrize("key", PLAIN_TOPIC_KEYS)
+@pytest.mark.parametrize(
+    ("value", "element"),
+    [
+        ("events/../pam-outbox", "events/../pam-outbox"),
+        ("./pam-outbox", "./pam-outbox"),
+        ("pam-outbox/", "pam-outbox/"),
+        ("pam-outbox/json", "pam-outbox/json"),
+        ("pam-outbox?x=1", "pam-outbox?x=1"),
+        ("pam-outbox#x", "pam-outbox#x"),
+        ("pam%2Doutbox", "pam%2Doutbox"),
+        ("pam outbox", "pam outbox"),
+        ("pám-outbox", "pám-outbox"),
+        ("henk-events,,x", ""),
+        ("henk-events,", ""),
+        ("henk-events, events/../pam-outbox", "events/../pam-outbox"),
+    ],
+)
+def test_relay_requires_plain_topic_elements(tmp_path, key, value, element):
+    section, field = key.split(".")
+    raw = _raw_with_relays([])
+    raw[section] = {field: value}
+
+    if section == "sessions" and ("/" in value or "," in value):
+        with pytest.raises(ConfigError, match=r"sessions\.topic must be a SINGLE ntfy topic name"):
+            _load_raw(tmp_path, raw, env={})
+    else:
+        config = _load_raw(tmp_path, raw, env={})
+        assert getattr(getattr(config, section), field) == value
+
+    raw["signal"]["relays"] = [_relay()]
+    raw["endpoints"]["ntfy"]["base_url"] = "http://vps:2586"
+    with pytest.raises(ConfigError) as caught:
+        _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX})
+    assert str(caught.value) == _plain_topic_error(key, element)
+
+
+@pytest.mark.parametrize("key", PLAIN_TOPIC_KEYS)
+@pytest.mark.parametrize("value", VALID_TOPIC_VALUES)
+def test_relay_accepts_plain_topics_with_existing_consumer_rules(tmp_path, key, value):
+    section, field = key.split(".")
+    raw = _raw_with_relays([_relay()])
+    raw[section] = {field: value}
+
+    if section == "sessions" and "," in value:
+        with pytest.raises(ConfigError, match=r"sessions\.topic must be a SINGLE ntfy topic name"):
+            _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX})
+    else:
+        config = _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX})
+        expected = value.strip() if section == "sessions" else value
+        assert getattr(getattr(config, section), field) == expected
+
+
+@pytest.mark.parametrize("value", [None, 42, "", "   "])
+def test_plain_topic_check_skips_blank_and_non_string_values(tmp_path, value):
+    raw = _raw_with_relays([_relay()])
+    raw["events"] = {"events_topic": value, "handoffs_topic": value}
+    config = _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX})
+    assert config.events.events_topic == config.events.handoffs_topic == value
+
+    raw["sessions"] = {"topic": value}
+    with pytest.raises(ConfigError, match=r"sessions\.topic must be a non-empty ntfy topic name"):
+        _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX})
+
+
+@pytest.mark.parametrize(
+    ("url", "values", "expected"),
+    [
+        ("http://invalid", ("events/../pam-outbox", "pam-outbox", "bad?"),
+         RELAY_NTFY_ERROR),
+        ("http://vps:2586", ("bad!, pam-outbox", "bad?", "bad#"),
+         _plain_topic_error("events.events_topic", "bad!")),
+        ("http://vps:2586", ("pam-outbox, bad!", "bad?", "bad#"),
+         _relay_topic_error("events.events_topic", "pam-outbox")),
+        ("http://vps:2586", ("henk-events", "bad?, bad!", "bad#"),
+         _plain_topic_error("events.handoffs_topic", "bad?")),
+    ],
+)
+def test_plain_topic_refusals_follow_origin_key_and_element_order(tmp_path, url, values, expected):
+    raw = _raw_with_relays([_relay()])
+    raw["endpoints"]["ntfy"]["base_url"] = url
+    for key, value in zip(PLAIN_TOPIC_KEYS, values, strict=True):
+        section, field = key.split(".")
+        raw.setdefault(section, {})[field] = value
+
+    with pytest.raises(ConfigError) as caught:
+        _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX})
+    assert str(caught.value) == expected
+
+
+async def test_plain_topics_at_the_ntfy_request_boundary(tmp_path, monkeypatch):
+    import httpx
+
+    from henk.events.intake import NtfyEventStream
+
+    paths = []
+
+    def respond(request):
+        paths.append(request.url.path)
+        return httpx.Response(200, text='{"event":"open"}\n')
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+
+    async def request(topic):
+        stream = NtfyEventStream("http://vps:2586", topic)
+        assert [frame async for frame in stream.subscribe(None)] == [{"event": "open"}]
+
+    alias = "events/../pam-outbox"
+    raw = _raw_with_relays([])
+    raw["events"] = {"events_topic": alias}
+    config = _load_raw(tmp_path, raw, env={})
+    await request(config.events.events_topic)
+    assert paths == ["/pam-outbox/json"]
+
+    raw = _raw_with_relays([_relay()])
+    for value in VALID_TOPIC_VALUES:
+        raw["events"] = {"events_topic": value}
+        config = _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX})
+        await request(config.events.events_topic)
+        assert paths[-1] == f"/{value}/json"
+        for element in config.events.events_topic.split(","):
+            topic = element.strip()
+            await request(topic)
+            assert paths[-1] == f"/{topic}/json"
+
+    raw["events"] = {"events_topic": alias}
+    with pytest.raises(ConfigError) as caught:
+        _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX})
+    assert str(caught.value) == _plain_topic_error("events.events_topic", alias)

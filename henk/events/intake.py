@@ -537,12 +537,14 @@ class NtfyEventStream:  # pragma: no cover - deploy path (needs live ntfy + http
         token: str = "",
         open_timeout: float = 30.0,
         read_timeout: float | None = None,
+        trust_env: bool = True,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._topic = topic
         self._token = token
         self._open_timeout = open_timeout
         self._read_timeout = read_timeout
+        self._trust_env = trust_env
 
     async def subscribe(self, since: str | None) -> AsyncGenerator[dict, None]:
         import json
@@ -568,7 +570,7 @@ class NtfyEventStream:  # pragma: no cover - deploy path (needs live ntfy + http
             None, connect=self._open_timeout, read=self._read_timeout
         )
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(timeout=timeout, trust_env=self._trust_env) as client:
                 async with client.stream(
                     "GET", url, params=params, headers=headers
                 ) as resp:

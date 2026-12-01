@@ -521,21 +521,22 @@ class SignalAdapter:
         if relay is None or not isinstance(env, dict):
             return self._convert_inbound(env)
 
+        group_id = relay.group_id
+        data = env.get("dataMessage")
+        edit = env.get("editMessage")
+        edited_data = edit.get("dataMessage") if isinstance(edit, dict) else None
+        sync = env.get("syncMessage")
+        sent = sync.get("sentMessage") if isinstance(sync, dict) else None
+        names_relay = any(_names_group(message, group_id) for message in (data, edited_data, sent))
+        if probe is not None and not names_relay:
+            return self._convert_inbound(env)
+
         try:
-            group_id = relay.group_id
-            data = env.get("dataMessage")
-            edit = env.get("editMessage")
-            edited_data = edit.get("dataMessage") if isinstance(edit, dict) else None
-            sync = env.get("syncMessage")
-            sent = sync.get("sentMessage") if isinstance(sync, dict) else None
             # One envelope carries one message shape; JSON null counts as absent.
             # Two shapes of which any names the relay group is malformed, so a
             # relay-group text can never ride along with a direct message.
-            if sum(shape is not None for shape in (data, edit, sync)) > 1:
-                for message in (data, edited_data, sent):
-                    group = message.get("groupInfo") if isinstance(message, dict) else None
-                    if isinstance(group, dict) and group.get("groupId") == group_id:
-                        raise ValueError("conflicting relay message shapes")
+            if names_relay and sum(shape is not None for shape in (data, edit, sync)) > 1:
+                raise ValueError("conflicting relay message shapes")
 
             if data is None:
                 data = edited_data
@@ -552,33 +553,25 @@ class SignalAdapter:
                     if isinstance(relay_item, RelayMembershipChanged):
                         # Invalidate here so a snapshot already in flight cannot verify.
                         probe[1].invalidate()
-                        return None
-            elif (
-                probe is None
-                and isinstance(sent, dict)
-                and _group_info(sent).get("groupId") == group_id
-            ):
+                    else:
+                        _relay_timestamp(env, data)
+                    return None
+            elif isinstance(sent, dict) and _group_info(sent).get("groupId") == group_id:
+                if probe is not None:
+                    _relay_sender(env)
+                    _relay_timestamp(env, sent)
+                    return None
                 logger.info("dropped relay group sync copy")
         except Exception:  # noqa: BLE001 - drop just this item without logging its content
-            if probe is None:
-                logger.warning("dropped malformed Signal envelope")
-                return None
-            # Before activation, ordinary conversion and allowlisting still apply.
+            logger.warning("dropped malformed Signal envelope")
+            return None
         return self._convert_inbound(env)
 
     def _convert_relay(
         self, env: dict, data: dict, group: dict, *, updates_only: bool,
     ) -> RelayMessage | RelayReaction | NotRelayable | RelayMembershipChanged | None:
         """Convert a message in the configured group if the relay claims it."""
-        # JSON null counts as absent, as in the ordinary conversion; any other
-        # non-string sender is dropped here so it can never reach a log line.
-        sender = env.get("sourceUuid")
-        if sender is None or sender == "":
-            sender = env.get("source")
-            if sender is None:
-                sender = ""
-        if not isinstance(sender, str):
-            raise ValueError("invalid relay sender")
+        sender = _relay_sender(env)
         update_type = group.get("type")
         if isinstance(update_type, str) and update_type == "UPDATE":
             return RelayMembershipChanged()
@@ -681,6 +674,29 @@ class SignalAdapter:
             removed=reaction.get("isRemove") is True,
             is_group=data.get("groupInfo") is not None,
         )
+
+
+def _names_group(message: object, group_id: str) -> bool:
+    """Look up a group id in bridge JSON without validating other fields."""
+    if type(message) is not dict:
+        return False
+    group = message.get("groupInfo")
+    if type(group) is not dict:
+        return False
+    ident = group.get("groupId")
+    return type(ident) is str and ident == group_id
+
+
+def _relay_sender(env: dict) -> str:
+    # JSON null counts as absent. Other non-string senders are malformed.
+    sender = env.get("sourceUuid")
+    if sender is None or sender == "":
+        sender = env.get("source")
+        if sender is None:
+            sender = ""
+    if not isinstance(sender, str):
+        raise ValueError("invalid relay sender")
+    return sender
 
 
 def _group_info(data: dict) -> dict:

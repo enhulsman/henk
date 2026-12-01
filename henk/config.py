@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
@@ -1376,10 +1377,15 @@ def _validate_relay_ntfy(
         ("events.handoffs_topic", events.handoffs_topic),
         ("sessions.topic", sessions.topic),
     ):
-        if not isinstance(topic_list, str):
+        if not isinstance(topic_list, str) or not topic_list.strip():
             continue
         for name in topic_list.split(","):
             topic = name.strip()
+            if re.fullmatch(r"[A-Za-z0-9_-]+", topic) is None:
+                raise ConfigError(
+                    f"{key} ({topic}) is not a plain ntfy topic name — use letters, "
+                    "digits, - and _ only while signal.relays is set"
+                )
             if topic in (envelope.INBOX, envelope.OUTBOX):
                 raise ConfigError(
                     f"{key} ({topic}) is a Pam relay topic — nothing else may subscribe to "

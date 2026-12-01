@@ -47,3 +47,30 @@ class OffsetCheckpoint:
         except OSError:
             logger.error("checkpoint write failed for %s", self._path, exc_info=True)
             return False
+
+    def seed(self, offset: str) -> bool:
+        """Create a durable first position while preserving any existing file."""
+        try:
+            try:
+                self._path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                return False
+
+            parent = self._path.parent
+            parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_name(self._path.name + ".tmp")
+            tmp.write_text(offset, encoding="utf-8")
+            with tmp.open("rb") as file:
+                os.fsync(file.fileno())
+            os.replace(tmp, self._path)
+            directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            return True
+        except OSError:
+            logger.error("checkpoint write failed for %s", self._path, exc_info=True)
+            return False

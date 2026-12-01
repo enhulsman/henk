@@ -85,7 +85,7 @@ async def test_authenticated_outbox_cannot_choose_destination_even_during_failur
 
     assert faults == ["/pam-outbox/json", "/pam-inbox"]
     assert_broker_requests(rig, {
-        ("GET", f"{BROKER}/pam-outbox/json?since={int(rig.outbox_clock)}"): 2,
+        ("GET", f"{BROKER}/pam-outbox/json?since={int(rig.outbox_clock) - 300}"): 2,
         ("POST", f"{BROKER}/pam-inbox"): 3,  # inbound failure, retry, outbox ack
         ("POST", f"{BROKER}/{NOTIFY}"): 1,
     })
@@ -119,7 +119,7 @@ async def test_membership_alerts_cannot_follow_redirects(
         await eventually(lambda: rig.at(f"/{NOTIFY}"))
     expected = {("POST", f"{BROKER}/{NOTIFY}"): 1}
     if runs_relay:
-        expected["GET", f"{BROKER}/pam-outbox/json?since={int(rig.outbox_clock)}"] = 1
+        expected["GET", f"{BROKER}/pam-outbox/json?since={int(rig.outbox_clock) - 300}"] = 1
     assert_broker_requests(rig, expected)
     [notice] = rig.at(f"/{NOTIFY}")
     assert notice.content.decode() == alert

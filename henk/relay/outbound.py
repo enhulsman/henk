@@ -32,6 +32,7 @@ from henk.events.intake import (
 )
 from henk.relay.envelope import (
     INBOX,
+    MAX_FUTURE_MS,
     MAX_REACTION_BYTES,
     OUTBOX,
     EnvelopeReceiver,
@@ -684,12 +685,12 @@ class OutboxSubscriber:
         self._timeout_ctx = timeout_ctx
         initial_offset = checkpoint.read()
         if initial_offset is None and seed_checkpoint is not None:
-            initial_offset = str(int(clock()))
+            initial_offset = str(int(clock()) - MAX_FUTURE_MS // 1000)
             if not seed_checkpoint(initial_offset):
                 raise OutboxCheckpointError("could not establish Pam relay outbox checkpoint")
         self._has_resume_point = initial_offset is not None
         if stream is None:
-            stream = NtfyEventStream(base_url, OUTBOX, token=token)
+            stream = NtfyEventStream(base_url, OUTBOX, token=token, trust_env=False)
         self._stream = ResumableEventStream(
             stream, initial_offset=initial_offset, clock=clock, mono_clock=mono_clock,
             timeout_ctx=timeout_ctx, sleep=sleep, liveness_deadline=liveness_deadline,
