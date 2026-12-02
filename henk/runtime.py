@@ -66,7 +66,12 @@ from henk.relay.envelope import OUTBOX, EnvelopeReceiver
 from henk.relay.guard import RunawayGuard
 from henk.relay.inbound import InboundRelay
 from henk.relay.membership import RelayMembership
-from henk.relay.outbound import OutboundRelay, OutboxSubscriber
+from henk.relay.outbound import (
+    OutboundRelay,
+    OutboxCheckpointError,
+    OutboxSubscriber,
+    SeenStateError,
+)
 from henk.relay.presence import RelayPresence
 from henk.reminders.note import DeliveredReminderNote
 from henk.reminders.scheduler import ReminderScheduler
@@ -415,6 +420,12 @@ def build_runtime(config: Config) -> tuple[App, httpx.AsyncClient]:
     )
 
 
+_RELAY_STATE_ALERT = (
+    "Henk did not start the Pam relay: its saved state on rp5 could not be read or "
+    "written. Details are in Henk's log."
+)
+
+
 class _PamDispatch:
     """The synchronous relay callbacks installed on the live dispatcher."""
 
@@ -485,6 +496,14 @@ class _PamRelay:
             try:
                 if await membership.startup():
                     await self._run_checked(membership, relay_client)
+            except (SeenStateError, OutboxCheckpointError):
+                # Both end the relay before activation and nothing restarts it,
+                # so say it once. A fixed line: the error can name a path.
+                try:
+                    await self._alert(_RELAY_STATE_ALERT)
+                except Exception:
+                    logger.warning("Pam relay start alert failed")
+                raise
             finally:
                 # A mismatch can schedule an alert during startup, before the
                 # membership worker that normally awaits those alerts has run.

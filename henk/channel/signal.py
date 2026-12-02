@@ -213,6 +213,11 @@ class SignalAdapter:
 
         A transport failure never propagates: it is logged, the adapter backs
         off, and the receive loop restarts. The agent process stays alive.
+
+        A membership update arrives only on this stream, so one sent while the
+        stream is down can be missed. Every exit therefore revokes the relay's
+        cached roster, and so does reopening the stream: no group send rides
+        on a roster read before or during the gap.
         """
         attempt = 0
         while True:
@@ -238,11 +243,21 @@ class SignalAdapter:
                 logger.warning(
                     "signal bridge receive failed (%s); backing off %.1fs", detail, delay
                 )
+                self._revoke_relay_roster()
                 await self._sleep(delay)
             else:
                 # The receive stream ended cleanly; reset backoff, brief pause.
                 attempt = 0
+                self._revoke_relay_roster()
                 await self._sleep(self._backoff_base)
+            self._revoke_relay_roster()
+
+    def _revoke_relay_roster(self) -> None:
+        """Make the next relay group send wait for a newly read roster."""
+        probe = self._relay_probe
+        membership = self._relay_membership if probe is None else probe[1]
+        if membership is not None:
+            membership.invalidate()
 
     async def send(self, text: str) -> SendOutcome:
         """Reply path: the adapter's own standing notice describes a failure."""

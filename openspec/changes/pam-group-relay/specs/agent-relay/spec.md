@@ -130,6 +130,13 @@ When the bridge does not know the group:
   `Henk did not start the Pam relay: the configured Pam group is not known to Signal on rp5. Check group_id under signal.relays.`
 - the direct path starts normally.
 
+When the group is known but the relay's saved state on rp5 (the record of replies already
+sent, or the outbox position) cannot be read, written or confirmed at startup:
+- the relay stays off, and nothing restarts it until Henk is restarted;
+- Henk publishes one fixed line to his notify topic, once, naming no path and no content:
+  `Henk did not start the Pam relay: its saved state on rp5 could not be read or written. Details are in Henk's log.`
+- the direct path starts normally.
+
 The relay group identifier, its members, the topic names and the destination of every relay
 send SHALL come from configuration and code only, never from any message, model output or
 envelope field.
@@ -149,6 +156,10 @@ envelope field.
 #### Scenario: An unknown group keeps the relay off and says so
 - **WHEN** the relay is enabled and the bridge does not list the configured group
 - **THEN** no relay task starts, exactly one startup line is published to the notify topic, and an owner direct message is answered normally
+
+#### Scenario: Unusable saved state keeps the relay off and says so
+- **WHEN** the relay is enabled, the group check passes, and the record of sent replies cannot be read or the outbox position cannot be written or confirmed
+- **THEN** no relay task starts, exactly one saved-state line is published to the notify topic, and an owner direct message is answered normally
 
 #### Scenario: Two relay entries refuse startup
 - **WHEN** `signal.relays` holds two entries
@@ -642,6 +653,11 @@ queue can never hide a membership change and no outbound part is sent before a f
 has succeeded. The pause state SHALL be checked again at every publish attempt of a waiting
 item: an item still waiting when the relay pauses is recorded `paused` and not published.
 
+**A gap in the receive stream.** A change notice arrives only on Henk's receive stream from
+the bridge. Whenever that stream ends, with an error or cleanly, and again when it is
+reopened, the last successful read SHALL be marked stale in the same way, so that no
+outbound part is sent on a member list read before or during the gap.
+
 **Mismatch.** The group's members SHALL equal the configured `members` plus Henk's own
 account. This guards against a member nobody configured; it does not block sharing, because
 adding a person is one line in `members` on rp5 and a restart. Unless the members match,
@@ -661,6 +677,10 @@ falls under the send-time stale limit.
 #### Scenario: An unconfigured member pauses the relay
 - **WHEN** `members` is omitted (the owner alone), a second person is added to the relay group, and a group-update envelope arrives
 - **THEN** the relay pauses in both directions, exactly one membership line is published to the notify topic, and the next outbox text is recorded `paused`, not sent and not acked
+
+#### Scenario: A receive-stream gap forces a fresh member read
+- **WHEN** the members were read less than 5 minutes ago and Henk's receive stream from the bridge ends, by an error or cleanly
+- **THEN** the next outbox text is not sent before a fresh member read, and a read made during the gap is not used once the stream is reopened
 
 #### Scenario: A membership change is seen with a full queue
 - **WHEN** 20 relay messages are waiting during an ntfy outage, a second person is added to the relay group, and a group-update envelope arrives

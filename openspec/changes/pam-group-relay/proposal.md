@@ -30,6 +30,9 @@ message text. Pick: these texts.
 - A configured group that Signal on rp5 does not know, at startup:
 
   `Henk did not start the Pam relay: the configured Pam group is not known to Signal on rp5. Check group_id under signal.relays.`
+- Saved relay state on rp5 that cannot be read or written, at startup:
+
+  `Henk did not start the Pam relay: its saved state on rp5 could not be read or written. Details are in Henk's log.`
 - The first discarded relay message of each kind on a day. Later ones that day go to the log
   only.
   - `Henk discarded a Pam relay message: the two keys differ or a message was altered.`

@@ -40,6 +40,10 @@ STARTUP_ALERT = (
     "Henk did not start the Pam relay: the configured Pam group is not known to Signal "
     "on rp5. Check group_id under signal.relays."
 )
+STATE_ALERT = (
+    "Henk did not start the Pam relay: its saved state on rp5 could not be read or "
+    "written. Details are in Henk's log."
+)
 LOST = "One message could not be passed to Pam and is lost. Send it again later."
 ALLOWLIST_LOG = "henk.channel.allowlist"
 PRIVATE_ERROR = "private relay error detail"
@@ -370,6 +374,17 @@ async def test_unknown_or_unverified_group_keeps_relay_off(
 
 
 UNVERIFIED_READ = runtime.SignalAdapter.read_relay_members
+
+
+def notices(rig):
+    """Every ntfy request so far, as (url, body, authorization)."""
+    return [
+        (str(req.url), req.content.decode(), req.headers.get("authorization"))
+        for req in rig.requests
+    ]
+
+
+STATE_NOTICE = (BASE + "/fixed-notify", STATE_ALERT, f"Bearer {TOKEN}")
 
 
 @pytest.mark.parametrize("edited", [False, True], ids=["data-message", "edit-message"])
@@ -873,6 +888,7 @@ async def test_unwritable_outbox_checkpoint_keeps_relay_off_and_dm_working(
         assert rig.app._adapter._relay is None
         assert rig.app._dispatcher._relay is None
         assert rig.subscriptions == rig.inbox() == []
+        assert notices(rig) == [STATE_NOTICE]
         assert "Pam relay stopped (OutboxCheckpointError)" in caplog.text
         assert not rig.outbox_offset.exists()
 
@@ -1200,7 +1216,8 @@ async def test_seed_sync_failure_keeps_relay_off_and_dm_working(rig, monkeypatch
         assert "Pam relay stopped (OutboxCheckpointError)" in caplog.text
         assert rig.app._adapter._relay is None
         assert rig.app._dispatcher._relay is None
-        assert rig.subscriptions == rig.requests == []
+        assert rig.subscriptions == []
+        assert notices(rig) == [STATE_NOTICE]
         assert [type(item) for item in rig.dispatch] == [InboundMessage]
 
 
@@ -1262,7 +1279,8 @@ async def test_unconfirmed_existing_outbox_position_keeps_relay_off_and_dm_worki
         ]
         assert rig.app._adapter._relay is None
         assert rig.app._dispatcher._relay is None
-        assert rig.subscriptions == rig.requests == rig.inbox() == []
+        assert rig.subscriptions == rig.inbox() == []
+        assert notices(rig) == [STATE_NOTICE]
         assert [type(item) for item in rig.dispatch] == [InboundMessage]
         assert rig.bridge.sends == [(OWNER, "direct answer")]
     assert rig.outbox_offset.read_text() == position
@@ -1318,6 +1336,77 @@ async def test_existing_outbox_position_is_confirmed_before_first_inbox_post(rig
     assert not [step for step in steps if step[0] == "sync" and step[2]]
 
 
+@pytest.mark.parametrize(
+    "saved",
+    [
+        pytest.param("{not json", id="not-json"),
+        pytest.param('["a list"]', id="wrong-shape"),
+        pytest.param('{"not-a-uuid": {}}', id="unknown-entry"),
+    ],
+)
+async def test_unreadable_seen_state_keeps_relay_off_with_one_fixed_alert(rig, caplog, saved):
+    seen_path = rig.root / "pam-relay-seen.json"
+    seen_path.write_text(saved)
+    rig.build([_relay()])
+    with caplog.at_level(logging.DEBUG):
+        async with rig.running():
+            await eventually(lambda: "Pam relay stopped" in caplog.text)
+            rig.feed(signal("for Pam", group=GROUP_ID), signal("direct", timestamp=1700000000002))
+            await eventually(lambda: (OWNER, "direct answer") in rig.bridge.sends)
+            assert "Pam relay stopped (SeenStateError)" in caplog.text
+            assert rig.app._adapter._relay is None
+            assert rig.app._dispatcher._relay is None
+            assert rig.worker_starts == rig.subscriptions == rig.inbox() == []
+            assert [type(item) for item in rig.dispatch] == [InboundMessage]
+        # One alert for the whole run, and it is the fixed line: no path, no content.
+        assert notices(rig) == [STATE_NOTICE]
+    assert seen_path.read_text() == saved
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    assert STATE_ALERT not in logged
+    assert saved not in logged and str(seen_path) not in logged
+
+
+async def test_a_failed_start_alert_that_ntfy_refuses_is_one_text_free_log_line(rig, caplog):
+    (rig.root / "pam-relay-seen.json").write_text("{not json")
+    rig.outage = True
+    rig.build([_relay()])
+    async with rig.running():
+        await eventually(lambda: "Pam relay stopped" in caplog.text)
+        rig.feed(signal("direct"))
+        await eventually(lambda: (OWNER, "direct answer") in rig.bridge.sends)
+        assert rig.app._adapter._relay is None
+        assert rig.subscriptions == []
+    # Tried once, not retried, and the relay still ends the way it did before.
+    assert notices(rig) == [STATE_NOTICE]
+    assert "Pam relay stopped (SeenStateError)" in caplog.text
+    failed = [r.getMessage() for r in caplog.records if "alert failed" in r.getMessage()]
+    assert failed == ["Pam relay start alert failed"]
+    assert "local transport offline" not in caplog.text
+
+
+async def test_a_start_that_succeeds_sends_no_state_alert(rig):
+    rig.build([_relay()])
+    async with rig.running():
+        await rig.ready()
+        assert rig.app._adapter._relay is not None
+    assert STATE_ALERT not in [body for _url, body, _auth in notices(rig)]
+
+
+async def test_a_start_that_fails_for_another_reason_does_not_blame_the_saved_state(
+    rig, monkeypatch, caplog,
+):
+    def refuse(*_args, **_kwargs):
+        raise RuntimeError(PRIVATE_ERROR)
+
+    monkeypatch.setattr(OutboundRelay, "__init__", refuse)
+    rig.build([_relay()])
+    async with rig.running():
+        await eventually(lambda: "Pam relay stopped (RuntimeError)" in caplog.text)
+        assert rig.app._adapter._relay is None
+    assert notices(rig) == []
+    assert PRIVATE_ERROR not in caplog.text
+
+
 async def test_restart_after_failed_seed_directory_sync_keeps_relay_off(
     tmp_path, monkeypatch, caplog,
 ):
@@ -1330,7 +1419,8 @@ async def test_restart_after_failed_seed_directory_sync_keeps_relay_off(
         await eventually(lambda: (OWNER, "direct answer") in first.bridge.sends)
         assert denied == [first.root]
         assert first.app._adapter._relay is None
-        assert first.subscriptions == first.requests == []
+        assert first.subscriptions == []
+        assert notices(first) == [STATE_NOTICE]
     # The rename happened before the refused directory sync: the cursor is visible.
     position = first.outbox_offset.read_text()
     assert position == str(int(first.outbox_clock) - 300)
@@ -1348,7 +1438,8 @@ async def test_restart_after_failed_seed_directory_sync_keeps_relay_off(
         assert "Pam relay stopped (OutboxCheckpointError)" in caplog.text
         assert second.app._adapter._relay is None
         assert second.app._dispatcher._relay is None
-        assert second.subscriptions == second.requests == second.inbox() == []
+        assert second.subscriptions == second.inbox() == []
+        assert notices(second) == [STATE_NOTICE]
         assert [type(item) for item in second.dispatch] == [InboundMessage]
     assert second.outbox_offset.read_text() == position
 

@@ -10,6 +10,7 @@ base64 of the internal id. Probes 7.3 and 7.5 confirm both on rp5.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 
@@ -19,7 +20,7 @@ import pytest
 from henk.channel import base
 from henk.channel.signal import SignalAdapter, SignalBridgeError, SignalCliRestBridge
 from henk.config import RelayConfig
-from henk.relay.membership import RelayMembership
+from henk.relay.membership import RelayMembership, RelaySendBlocked
 from tests.conftest import FakeBridge
 from tests.test_relay_adapter import (
     ACCOUNT,
@@ -373,3 +374,172 @@ async def test_the_adapter_names_the_group_by_its_configured_id_and_never_as_a_p
 
     assert bridge.group_sends == [(GROUP_ID, TEXT)]
     assert bridge.person_sends == [OWNER]
+
+
+# --- A gap in the receive stream revokes the cached roster ------------------------
+#
+# A membership update reaches Henk only as an envelope on the receive stream. While
+# the stream is down an update can be missed, so the roster read before the gap may
+# no longer be the group's: every exit of the stream revokes it, and so does the
+# moment the next stream is opened.
+
+
+class GapBridge(FakeBridge):
+    """Ends its first receive stream (an error, or a clean end), holds the second open."""
+
+    def __init__(self, first_exit: Exception | None) -> None:
+        super().__init__()
+        self.first_exit = first_exit
+        self.streams = 0
+        self.reopened = asyncio.Event()
+
+    async def receive(self):
+        self.streams += 1
+        if self.streams == 1:
+            if self.first_exit is not None:
+                raise self.first_exit
+            return
+        self.reopened.set()
+        await asyncio.Event().wait()
+        yield {}  # pragma: no cover - makes this an async generator
+
+
+class Gap:
+    """The adapter's pause between two receive streams, held until released."""
+
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def sleep(self, _delay: float) -> None:
+        self.entered.set()
+        await self.release.wait()
+
+
+async def receiving(adapter):
+    async for _item in adapter.messages():
+        pass
+
+
+async def started_membership(adapter, read):
+    async def alert(_line):
+        pytest.fail("a matching roster raises no alert")
+
+    membership = RelayMembership((OWNER,), account=ACCOUNT, read=read, alert=alert)
+    assert await membership.startup() is True
+    assert membership.can_send()
+    return membership
+
+
+STREAM_EXITS = [
+    pytest.param(SignalBridgeError("websocket closed"), id="stream-error"),
+    pytest.param(None, id="clean-end"),
+]
+
+
+@pytest.mark.parametrize("first_exit", STREAM_EXITS)
+async def test_a_receive_stream_exit_revokes_the_roster_until_it_is_read_again(first_exit):
+    bridge = GapBridge(first_exit)
+    bridge.groups = [group([OWNER_ENTRY, ACCOUNT_ENTRY])]
+    gap = Gap()
+    adapter = relay_adapter(bridge, sleep=gap.sleep)
+    membership = await started_membership(adapter, adapter.read_relay_members)
+    adapter.attach_relay_membership(membership)
+    assert bridge.group_reads == 1
+
+    loop = asyncio.create_task(receiving(adapter))
+    try:
+        await asyncio.wait_for(gap.entered.wait(), 2)
+
+        assert not membership.can_send()
+        with pytest.raises(RelaySendBlocked):
+            await adapter.send_relay(TEXT)
+        assert bridge.group_sends == [] and bridge.group_reads == 1
+
+        assert await membership.check() == "allowed"
+        assert bridge.group_reads == 2
+        outcome, _ = await adapter.send_relay(TEXT)
+        assert outcome is base.SendOutcome.DELIVERED
+        assert bridge.group_sends == [(GROUP_ID, TEXT)]
+    finally:
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)
+
+
+@pytest.mark.parametrize("first_exit", STREAM_EXITS)
+async def test_a_roster_read_during_the_gap_is_revoked_when_the_stream_reopens(first_exit):
+    bridge = GapBridge(first_exit)
+    bridge.groups = [group([OWNER_ENTRY, ACCOUNT_ENTRY])]
+    gap = Gap()
+    adapter = relay_adapter(bridge, sleep=gap.sleep)
+    membership = await started_membership(adapter, adapter.read_relay_members)
+    adapter.attach_relay_membership(membership)
+
+    loop = asyncio.create_task(receiving(adapter))
+    try:
+        await asyncio.wait_for(gap.entered.wait(), 2)
+        assert await membership.check() == "allowed"
+        assert membership.can_send()
+
+        gap.release.set()
+        await asyncio.wait_for(bridge.reopened.wait(), 2)
+
+        # An update sent during the gap may never arrive on the new stream.
+        assert not membership.can_send()
+        with pytest.raises(RelaySendBlocked):
+            await adapter.send_relay(TEXT)
+        assert bridge.group_sends == []
+        assert await membership.check() == "allowed"
+        assert bridge.group_reads == 3
+    finally:
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)
+
+
+@pytest.mark.parametrize("first_exit", STREAM_EXITS)
+async def test_a_stream_exit_before_activation_revokes_the_startup_roster(first_exit):
+    bridge = GapBridge(first_exit)
+    bridge.groups = [group([OWNER_ENTRY, ACCOUNT_ENTRY])]
+    gap = Gap()
+    adapter = SignalAdapter(bridge, owner=OWNER, account=ACCOUNT, sleep=gap.sleep)
+    relay = RelayConfig("pam", GROUP_ID, (OWNER,))
+
+    async def read():
+        return await adapter.read_relay_members(relay)
+
+    membership = await started_membership(adapter, read)
+    adapter.prepare_relay(relay, membership)
+
+    loop = asyncio.create_task(receiving(adapter))
+    try:
+        await asyncio.wait_for(gap.entered.wait(), 2)
+
+        assert not membership.can_send()
+        # Activation still succeeds on the passed startup check, but nothing is
+        # sent to the group on the roster read before the gap.
+        adapter.activate_relay(relay, membership)
+        with pytest.raises(RelaySendBlocked):
+            await adapter.send_relay(TEXT)
+        assert bridge.group_sends == [] and bridge.group_reads == 1
+    finally:
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)
+
+
+@pytest.mark.parametrize("first_exit", STREAM_EXITS)
+async def test_without_a_relay_a_stream_exit_reads_no_group_and_reconnects(first_exit):
+    bridge = GapBridge(first_exit)
+    gap = Gap()
+    adapter = SignalAdapter(bridge, owner=OWNER, account=ACCOUNT, sleep=gap.sleep)
+
+    loop = asyncio.create_task(receiving(adapter))
+    try:
+        await asyncio.wait_for(gap.entered.wait(), 2)
+        gap.release.set()
+        await asyncio.wait_for(bridge.reopened.wait(), 2)
+
+        assert not loop.done()
+        assert bridge.group_reads == 0 and bridge.streams == 2
+    finally:
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)
