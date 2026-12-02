@@ -17,6 +17,7 @@ from tests.test_relay_isolation import (
     BRIDGE,
     BROKER,
     DIRECT,
+    GROUP_SEND_ID,
     INBOUND,
     NOTIFY,
     OUTBOUND,
@@ -80,7 +81,7 @@ async def test_authenticated_outbox_cannot_choose_destination_even_during_failur
         _, blocked_id = rig.outbox(GUARDED)
         await rig.checkpointed(blocked_id)
         assert [(send["recipients"], send["message"]) for send in rig.sends()] == [
-            ([GROUP_ID], OUTBOUND),
+            ([GROUP_SEND_ID], OUTBOUND),
         ]
 
     assert faults == ["/pam-outbox/json", "/pam-inbox"]
@@ -182,3 +183,12 @@ def test_compose_adds_no_ports_volumes_or_mounts():
         for key in ("ports", "expose", "volumes", "volumes_from", "tmpfs"):
             assert service.get(key, []) == main["services"][name].get(key, []), (name, key)
     assert "henk_audit:/data/audit" in current["services"]["henk"]["volumes"]
+
+
+def test_the_bridge_is_told_not_to_download_attachments():
+    """Design D13. The switch only acts in json-rpc mode and only when exactly ``true``."""
+    repo = Path(__file__).resolve().parents[1]
+    compose = yaml.safe_load((repo / "docker-compose.yml").read_text())
+    environment = compose["services"]["signal-cli-rest-api"]["environment"]
+    assert "MODE=json-rpc" in environment
+    assert "JSON_RPC_IGNORE_ATTACHMENTS=true" in environment

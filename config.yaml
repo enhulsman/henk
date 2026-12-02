@@ -45,8 +45,12 @@ signal:
   # Example (replace relays: [] to enable):
   # relays:
   #   - name: pam
+  #     # The group's internal_id from the bridge's group list (the form a received
+  #     # message carries), not its "group...." id; Henk derives the send form.
   #     group_id: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-  #     members: # Omit to allow only the owner besides Henk.
+  #     # Omit to allow only the owner besides Henk. Each person once, as a
+  #     # number or a UUID; the owner in the form owner.id has.
+  #     members:
   #       - "+31600000000"
   #     ack_timeout_seconds: 60
   #     silence_minutes: 7

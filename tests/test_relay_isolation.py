@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -33,6 +34,8 @@ BROKER = "http://vps:2586"
 BRIDGE = "http://signal-stub.invalid"
 NOTIFY = "fixed-notify"
 KEY = bytes.fromhex(KEY_HEX)
+#: The group as the bridge is addressed in a send: its own form of ``GROUP_ID``.
+GROUP_SEND_ID = "group." + base64.b64encode(GROUP_ID.encode()).decode()
 INBOUND = "canary-7f3a"
 OUTBOUND = "canary-9c1e"
 EMOJI = "🪼"
@@ -233,7 +236,7 @@ class LocalRelay:
             return httpx.Response(200, stream=OutboxStream(self.frames))
         if request.url.path == "/v2/send":
             payload = json.loads(request.content)
-            timestamp = SENT_REF if payload["recipients"] == [GROUP_ID] else "1700000000999"
+            timestamp = SENT_REF if payload["recipients"] == [GROUP_SEND_ID] else "1700000000999"
             return httpx.Response(201, json=[{"timestamp": timestamp}])
         return httpx.Response(200)
 
@@ -359,7 +362,7 @@ async def test_relay_canaries_and_emoji_use_only_their_transports(relay_local):
         assert (inbound.kind, inbound.text) == ("text", INBOUND)
         outbox_id, ntfy_id = rig.outbox(OUTBOUND)
         await rig.checkpointed(ntfy_id)
-        assert_sent(rig, GROUP_ID, OUTBOUND)
+        assert_sent(rig, GROUP_SEND_ID, OUTBOUND)
         assert any((item.kind, item.ref) == ("ack", outbox_id) for item in rig.inbox())
 
         reaction = signal("", group=GROUP_ID, timestamp=now_ms(), reaction_to=int(SENT_REF))
@@ -560,7 +563,7 @@ async def test_relay_bypasses_owner_turn_queue_gate_and_commands(relay_local, mo
 
         outbox_id, ntfy_id = rig.outbox(OUTBOUND)
         await rig.checkpointed(ntfy_id)
-        assert_sent(rig, GROUP_ID, OUTBOUND)
+        assert_sent(rig, GROUP_SEND_ID, OUTBOUND)
         rig.feed(signal(INBOUND, group=GROUP_ID, timestamp=now_ms()))
         rig.feed(signal("", group=GROUP_ID, timestamp=now_ms(), reaction_to=int(SENT_REF)))
         await eventually(lambda: len(rig.inbox()) == 3)
@@ -627,7 +630,7 @@ async def test_relay_sent_reference_absent_from_logical_sqlite_values(relay_loca
     async with rig.running():
         _, ntfy_id = rig.outbox(OUTBOUND)
         await rig.checkpointed(ntfy_id)
-        assert_sent(rig, GROUP_ID, OUTBOUND)
+        assert_sent(rig, GROUP_SEND_ID, OUTBOUND)
         rig.feed(signal("", group=GROUP_ID, timestamp=now_ms(), reaction_to=int(SENT_REF)))
         await eventually(lambda: any(item.kind == "reaction" for item in rig.inbox()))
         rig.feed(signal(DIRECT))

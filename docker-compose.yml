@@ -74,6 +74,10 @@ services:
     image: bbernhard/signal-cli-rest-api:latest
     environment:
       - MODE=json-rpc # persistent daemon + websocket receive (no polling)
+      # Received attachments are never downloaded to the volume (pam-group-relay
+      # D13). The bridge passes --ignore-attachments to signal-cli only in
+      # json-rpc mode and only for the exact value "true".
+      - JSON_RPC_IGNORE_ATTACHMENTS=true
     volumes:
       - signal-cli-config:/home/.local/share/signal-cli
     # No `ports:` — deliberately unpublished so the bridge stays private.

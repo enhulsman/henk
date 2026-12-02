@@ -13,6 +13,7 @@ lazily imports its websocket dependency.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 from contextlib import aclosing, nullcontext
@@ -117,6 +118,20 @@ class SignalBridge(Protocol):
         value is the response's sent timestamp as an int (``None`` when the bridge
         reported none). The adapter's minting still tolerates a decimal string.
         """
+        ...
+
+    async def send_group(self, group_id: str, text: str) -> int | None:
+        """Send one plain message to the group an envelope names ``group_id``.
+
+        The bridge owns the translation to its own send form. Same errors and
+        return value as ``send``.
+        """
+        ...
+
+    async def list_groups(self) -> object:
+        """Return the bridge's decoded list of the account's groups, members
+        expanded where the bridge can. May raise SignalBridgeError, whose text
+        carries nothing of the response."""
         ...
 
     async def send_receipt(self, recipient: str, timestamp: int) -> None:
@@ -251,10 +266,25 @@ class SignalAdapter:
         """Return the configured group's verified, normalized identities.
 
         Startup can supply the relay configuration before enabling conversion.
-        Owner probe 7.5 must confirm the bridge endpoint, group ID form and
-        identity translation before a roster can be trusted.
+        ``None`` means unverified: no relay, a failed read, a group the bridge
+        does not list exactly once under the configured id, or a member list in
+        a shape this does not know. Each member reads as the identity it is
+        configured under (the bridge may list a number where the configuration
+        holds a UUID), so the caller compares like with like; anyone else keeps
+        the identity the bridge gave and makes the roster differ. Built from the
+        bridge's source; owner probe 7.5 confirms it on rp5.
         """
-        return None
+        if relay is None:
+            relay = self._relay
+        if relay is None:
+            return None
+        try:
+            groups = await self._bridge.list_groups()
+        except SignalBridgeError:
+            # No detail: a bridge error can echo the account or a group.
+            logger.warning("relay member read failed")
+            return None
+        return _relay_roster(groups, relay.group_id, {*relay.members, self._account})
 
     def prepare_relay(self, relay: RelayConfig, membership: RelayMembership) -> None:
         """Watch for roster updates before starting the startup read."""
@@ -405,7 +435,10 @@ class SignalAdapter:
                 if membership.pause_count != relay_pause_count or not membership.can_send():
                     raise RelaySendBlocked
             try:
-                returned = await self._bridge.send(recipient, text, **extra)
+                if to_relay:
+                    returned = await self._bridge.send_group(recipient, text)
+                else:
+                    returned = await self._bridge.send(recipient, text, **extra)
                 return True, returned
             except SignalBridgeError as exc:
                 detail = "bridge error" if to_relay else exc
@@ -700,6 +733,55 @@ def _relay_sender(env: dict) -> str:
     return sender
 
 
+def _relay_roster(groups: object, group_id: str, configured: set[str]) -> frozenset[str] | None:
+    """The members of the one listed group whose ``internal_id`` is ``group_id``.
+
+    ``internal_id`` is the form an envelope's ``groupInfo.groupId`` carries, so a
+    configuration holding the bridge's send form finds no group and stays off.
+    A member is a string, or an object with ``number`` and ``uuid`` (the expanded
+    list). Pending invites and requests are not members: they cannot read the
+    group, and joining arrives as a group update that forces a new read.
+    Anything else is unverified, and so is an identifier listed twice: two
+    entries must never fold into one configured identity.
+    """
+    if not isinstance(groups, list):
+        return None
+    listed = [
+        entry for entry in groups
+        if isinstance(entry, dict) and entry.get("internal_id") == group_id
+    ]
+    if len(listed) != 1 or not isinstance(listed[0].get("members"), list):
+        return None
+    roster: set[str] = set()
+    seen: set[str] = set()
+    for member in listed[0]["members"]:
+        if isinstance(member, str):
+            identifiers = [member]
+        elif isinstance(member, dict):
+            identifiers = [member.get("uuid"), member.get("number")]
+        else:
+            return None
+        if any(value is not None and not isinstance(value, str) for value in identifiers):
+            return None
+        identifiers = [value for value in identifiers if value]
+        if not identifiers or seen.intersection(identifiers):
+            return None
+        seen.update(identifiers)
+        roster.add(next((value for value in identifiers if value in configured), identifiers[0]))
+    return frozenset(roster)
+
+
+def _group_send_recipient(group_id: str) -> str:
+    """The bridge's send form of a group id: the only place that knows it.
+
+    signal-cli-rest-api addresses a group in ``/v2/send`` as ``group.`` plus the
+    base64 of the id that envelopes and the group list's ``internal_id`` carry;
+    an id without the prefix is taken for a username. Read from the bridge's
+    source; owner probe 7.3 confirms it on rp5.
+    """
+    return "group." + base64.b64encode(group_id.encode()).decode("ascii")
+
+
 def _group_info(data: dict) -> dict:
     if "groupInfo" not in data:
         return {}
@@ -969,6 +1051,33 @@ class SignalCliRestBridge:
         except Exception as exc:  # noqa: BLE001
             raise SignalBridgeError(f"send failed: {exc}") from exc
         return _response_timestamp(resp)
+
+    async def send_group(self, group_id: str, text: str) -> int | None:
+        """POST one plain message to a group, named as envelopes name it."""
+        return await self.send(_group_send_recipient(group_id), text)
+
+    async def list_groups(self) -> object:
+        """GET the account's groups, members expanded to number and UUID.
+
+        A bridge that predates ``expand`` ignores it and lists members as
+        strings; the member read takes both. The error carries no detail: the
+        request path holds the account and a response can hold names and ids.
+        """
+        groups: object = None
+        failed = False
+        try:
+            async with self._build_client() as client:
+                resp = await client.get(
+                    f"{self._base_url}/v1/groups/{self._account}", params={"expand": "true"}
+                )
+                resp.raise_for_status()
+                groups = resp.json()
+        except Exception:  # noqa: BLE001 - normalise every failure
+            failed = True
+        # Raised outside the handler so __context__ holds no bridge error.
+        if failed:
+            raise SignalBridgeError("group list failed") from None
+        return groups
 
     # Acknowledgement requests (owner-acknowledgement design D6/D7). Each is one
     # attempt through `_build_client`, with no retry and no bound of its own: the

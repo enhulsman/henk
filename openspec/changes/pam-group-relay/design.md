@@ -400,9 +400,17 @@ unverified membership. Held text falls under the stale rule, so after 4 minutes 
 `stale`, and Pam's deadline handles it (nudge by ntfy; a chat reply as a text-free status
 line).
 
-**Unverified.** The bridge endpoint and whether members are listed as numbers or as UUIDs
-(task 7.5). The owner should also set the group to "only admins can add members" and keep
-the group link off.
+**The read, built ahead of the probe.** Henk asks the bridge for its groups
+(`GET /v1/groups/<account>?expand=true`) and takes the one entry whose `internal_id` equals
+the configured `group_id`. A member is a string or, expanded, an object with `number` and
+`uuid`; each member reads as the identity it is configured under, so a listed number matches
+an owner configured by UUID. Pending invites and requests are not members. No entry, two
+entries, an unknown shape or an identifier listed twice is "unknown". For a send the bridge
+wants `group.` plus the base64 of that id; one function derives it. All of this is read from
+the bridge's source (its latest version; the compose file pins none) and was built on
+2 Dec before the live probes, which confirm it on rp5: task 7.5 for the list, task 7.3 for
+the send form. The owner should also set the group to "only admins can add members" and
+keep the group link off.
 
 ### D10. Startup check and provisioning order
 
