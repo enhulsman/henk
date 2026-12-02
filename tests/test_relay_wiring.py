@@ -1227,3 +1227,170 @@ async def test_existing_outbox_id_requests_only_following_frames(rig, monkeypatc
         await eventually(lambda: rig.outbox_offset.read_text() == "last")
         assert broker.requested_frames == ["next", "last"]
         assert rig.bridge.sends == [(GROUP_ID, "next"), (GROUP_ID, "last")]
+
+
+def _deny_directory_sync(monkeypatch, directory):
+    fsync = os.fsync
+    denied = []
+
+    def fail_sync(fd):
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if path == directory:
+            denied.append(path)
+            raise OSError("checkpoint sync refused")
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_sync)
+    return denied
+
+
+async def test_unconfirmed_existing_outbox_position_keeps_relay_off_and_dm_working(
+    rig, monkeypatch, caplog,
+):
+    position = str(int(rig.outbox_clock) - 1)
+    rig.outbox_offset.write_text(position)
+    denied = _deny_directory_sync(monkeypatch, rig.root)
+    rig.build([_relay()])
+    async with rig.running():
+        await eventually(lambda: rig.subscriptions or "OutboxCheckpointError" in caplog.text)
+        rig.feed(signal("for Pam", group=GROUP_ID), signal("direct", timestamp=1700000000002))
+        await eventually(lambda: (OWNER, "direct answer") in rig.bridge.sends)
+        assert denied == [rig.root]
+        assert "Pam relay stopped (OutboxCheckpointError)" in caplog.text
+        assert [r.getMessage() for r in caplog.records if r.name == "henk.events.checkpoint"] == [
+            f"checkpoint sync failed for {rig.outbox_offset}",
+        ]
+        assert rig.app._adapter._relay is None
+        assert rig.app._dispatcher._relay is None
+        assert rig.subscriptions == rig.requests == rig.inbox() == []
+        assert [type(item) for item in rig.dispatch] == [InboundMessage]
+        assert rig.bridge.sends == [(OWNER, "direct answer")]
+    assert rig.outbox_offset.read_text() == position
+
+
+async def test_existing_outbox_position_is_confirmed_before_first_inbox_post(rig, monkeypatch):
+    broker = ReplayBroker(rig, monkeypatch)
+    position = str(int(rig.outbox_clock) - 1)
+    rig.outbox_offset.write_text(position)
+    broker.publish("retained", int(position), text="at saved position")
+    steps = []
+    writing = []
+    fsync = os.fsync
+    write = runtime.OffsetCheckpoint.write
+    broker_post = rig.client._transport.handler
+
+    def observe_sync(fd):
+        steps.append(("sync", Path(os.readlink(f"/proc/self/fd/{fd}")), bool(writing)))
+        fsync(fd)
+
+    def observe_write(checkpoint, offset):
+        steps.append(("write", offset))
+        writing.append(offset)
+        try:
+            return write(checkpoint, offset)
+        finally:
+            writing.pop()
+
+    async def observe_post(request):
+        if request.url.path == "/pam-inbox":
+            steps.append(("post",))
+        return await broker_post(request)
+
+    rig.client._transport.handler = observe_post
+    monkeypatch.setattr(os, "fsync", observe_sync)
+    monkeypatch.setattr(runtime.OffsetCheckpoint, "write", observe_write)
+    rig.build([_relay()])
+    async with rig.running():
+        await asyncio.wait_for(broker.connecting.wait(), 4)
+        rig.feed(signal("for Pam", group=GROUP_ID, timestamp=int(rig.outbox_clock * 1000)))
+        await eventually(lambda: len(rig.inbox()) == 1)
+        assert steps == [("sync", rig.root, False), ("post",)]
+        assert broker.offsets_at_post == [position]
+        assert rig.outbox_offset.read_text() == position
+        assert rig.subscriptions == [(BASE, "pam-outbox", TOKEN, position)]
+
+        broker.release_connect.set()
+        await eventually(lambda: rig.outbox_offset.read_text() == "retained")
+        assert broker.requested_frames == ["retained"]
+        assert rig.bridge.sends == [(GROUP_ID, "at saved position")]
+    # A later ordinary checkpoint write syncs nothing.
+    assert ("write", "retained") in steps
+    assert not [step for step in steps if step[0] == "sync" and step[2]]
+
+
+async def test_restart_after_failed_seed_directory_sync_keeps_relay_off(
+    tmp_path, monkeypatch, caplog,
+):
+    first = Rig(tmp_path, monkeypatch)
+    denied = _deny_directory_sync(monkeypatch, first.root)
+    first.build([_relay()])
+    async with first.running():
+        await eventually(lambda: first.subscriptions or "OutboxCheckpointError" in caplog.text)
+        first.feed(signal("direct"))
+        await eventually(lambda: (OWNER, "direct answer") in first.bridge.sends)
+        assert denied == [first.root]
+        assert first.app._adapter._relay is None
+        assert first.subscriptions == first.requests == []
+    # The rename happened before the refused directory sync: the cursor is visible.
+    position = first.outbox_offset.read_text()
+    assert position == str(int(first.outbox_clock) - 300)
+
+    monkeypatch.undo()
+    caplog.clear()
+    second = Rig(tmp_path, monkeypatch)
+    denied = _deny_directory_sync(monkeypatch, second.root)
+    second.build([_relay()])
+    async with second.running():
+        await eventually(lambda: second.subscriptions or "OutboxCheckpointError" in caplog.text)
+        second.feed(signal("for Pam", group=GROUP_ID), signal("direct", timestamp=1700000000002))
+        await eventually(lambda: (OWNER, "direct answer") in second.bridge.sends)
+        assert denied == [second.root]
+        assert "Pam relay stopped (OutboxCheckpointError)" in caplog.text
+        assert second.app._adapter._relay is None
+        assert second.app._dispatcher._relay is None
+        assert second.subscriptions == second.requests == second.inbox() == []
+        assert [type(item) for item in second.dispatch] == [InboundMessage]
+    assert second.outbox_offset.read_text() == position
+
+
+@pytest.mark.parametrize("phase", ["pending", "failed"])
+async def test_inactive_relay_group_list_reaction_gets_the_fixed_warning(
+    rig, caplog, phase,
+):
+    caplog.set_level(logging.DEBUG)
+    rig.roster = None
+    if phase == "pending":
+        rig.release_probe.clear()
+    rig.build([_relay()])
+
+    canary = "list-reaction-canary"
+    frame = signal(None, group=GROUP_ID, timestamp=1700000012345)
+    data = frame["envelope"]["dataMessage"]
+    del data["message"]
+    data["reaction"] = [canary]
+    direct = signal("direct", timestamp=1700000000002)
+
+    async with rig.running() as task:
+        await asyncio.wait_for(rig.probe_started.wait(), 4)
+        if phase == "failed":
+            await eventually(lambda: len(rig.requests) == 1)
+            assert rig.requests[0].url.path == "/fixed-notify"
+            await eventually(lambda: not rig.app._relay._membership._alert_tasks)
+        rig.requests.clear()
+        caplog.clear()
+        rig.feed(frame, direct)
+        await eventually(lambda: task.done() or rig.bridge.sends)
+        assert not task.done()
+        assert rig.bridge.sends == [(OWNER, "direct answer")]
+        (item,) = rig.dispatch
+        assert type(item) is InboundMessage
+        assert (item.sender, item.text, item.is_group) == (OWNER, "direct", False)
+        assert rig.requests == rig.subscriptions == rig.relay_records() == []
+        assert rig.app._dispatcher.relay_queue.empty()
+
+        adapter_records = [r for r in caplog.records if r.name == "henk.channel.signal"]
+        assert [r.getMessage() for r in adapter_records] == ["dropped malformed Signal envelope"]
+        assert all(record.exc_info is None for record in adapter_records)
+        assert canary not in caplog.text
+        assert canary not in repr(rig.dispatch)
+        assert all(canary not in repr(record.args) for record in caplog.records)

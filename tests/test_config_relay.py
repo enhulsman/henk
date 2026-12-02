@@ -673,7 +673,7 @@ def test_relay_accepts_plain_topics_with_existing_consumer_rules(tmp_path, key, 
         assert getattr(getattr(config, section), field) == expected
 
 
-@pytest.mark.parametrize("value", [None, 42, "", "   "])
+@pytest.mark.parametrize("value", ["", "   "])
 def test_plain_topic_check_skips_blank_and_non_string_values(tmp_path, value):
     raw = _raw_with_relays([_relay()])
     raw["events"] = {"events_topic": value, "handoffs_topic": value}
@@ -753,3 +753,81 @@ async def test_plain_topics_at_the_ntfy_request_boundary(tmp_path, monkeypatch):
     with pytest.raises(ConfigError) as caught:
         _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX})
     assert str(caught.value) == _plain_topic_error("events.events_topic", alias)
+
+
+EVENT_TOPIC_KEYS = ("events.events_topic", "events.handoffs_topic")
+NON_STRING_TOPIC_VALUES = (
+    ["henk-events", "events/../pam-outbox"],
+    {"a": "pam-outbox"},
+    42,
+    True,
+    None,
+)
+
+
+@pytest.mark.parametrize("key", EVENT_TOPIC_KEYS)
+@pytest.mark.parametrize(
+    "value", NON_STRING_TOPIC_VALUES, ids=["list", "mapping", "number", "boolean", "null"],
+)
+def test_relay_refuses_non_string_event_topics(tmp_path, key, value):
+    section, field = key.split(".")
+    raw = _raw_with_relays([])
+    raw[section] = {field: value}
+    config = _load_raw(tmp_path, raw, env={})
+    assert getattr(config.events, field) == value
+
+    raw["signal"]["relays"] = [_relay()]
+    raw["endpoints"]["ntfy"]["base_url"] = "http://vps:2586"
+    with pytest.raises(ConfigError) as caught:
+        _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX})
+    assert str(caught.value) == (
+        f"{key} ({str(value)}) is not a plain ntfy topic name — use letters, digits, "
+        "- and _ only while signal.relays is set"
+    )
+
+
+async def test_non_string_event_topic_aliases_at_the_ntfy_request_boundary(
+    tmp_path, monkeypatch,
+):
+    import httpx
+
+    from henk.events.intake import NtfyEventStream
+
+    paths = []
+
+    def respond(request):
+        paths.append(request.url.path)
+        return httpx.Response(200, text='{"event":"open"}\n')
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+
+    for value, aliased in (
+        (["henk-events", "events/../pam-outbox"], None),
+        (["henk-events", "/../../pam-outbox/json?"], "/pam-outbox/json"),
+    ):
+        raw = _raw_with_relays([])
+        raw["events"] = {"events_topic": value}
+        config = _load_raw(tmp_path, raw, env={})
+        stream = NtfyEventStream("http://vps:2586", config.events.events_topic)
+        assert [frame async for frame in stream.subscribe(None)] == [{"event": "open"}]
+        requested = paths[-1]
+        # The old check skipped the whole value; its plain element is not what is requested.
+        assert requested != "/henk-events/json"
+        if aliased is None:
+            assert re.fullmatch(r"/[A-Za-z0-9_-]+/json", requested) is None
+        else:
+            assert requested == aliased
+
+        raw = _raw_with_relays([_relay()])
+        raw["events"] = {"events_topic": value}
+        with pytest.raises(ConfigError) as caught:
+            _load_raw(tmp_path, raw, env={KEY_ENV: KEY_HEX})
+        assert str(caught.value) == (
+            f"events.events_topic ({str(value)}) is not a plain ntfy topic name — use "
+            "letters, digits, - and _ only while signal.relays is set"
+        )
+    assert len(paths) == 2

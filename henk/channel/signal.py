@@ -575,14 +575,15 @@ class SignalAdapter:
         update_type = group.get("type")
         if isinstance(update_type, str) and update_type == "UPDATE":
             return RelayMembershipChanged()
+        reaction = data.get("reaction")
+        # Checked before the probe-phase return so it gets the fixed warning.
+        if reaction is not None and not isinstance(reaction, dict):
+            raise ValueError("invalid reaction")
         if updates_only or not sender or sender != self._owner:
             return None
         if env.get("editMessage") is not None:
             return NotRelayable()
-        reaction = data.get("reaction")
         if reaction is not None:
-            if not isinstance(reaction, dict):
-                raise ValueError("invalid reaction")
             return self._convert_relay_reaction(env, data, reaction)
 
         body = data.get("message")

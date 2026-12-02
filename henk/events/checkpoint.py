@@ -48,6 +48,19 @@ class OffsetCheckpoint:
             logger.error("checkpoint write failed for %s", self._path, exc_info=True)
             return False
 
+    def confirm(self) -> bool:
+        """Sync the parent directory so an existing file's entry is durable."""
+        try:
+            directory = os.open(self._path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            return True
+        except OSError:
+            logger.error("checkpoint sync failed for %s", self._path)
+            return False
+
     def seed(self, offset: str) -> bool:
         """Create a durable first position while preserving any existing file."""
         try:

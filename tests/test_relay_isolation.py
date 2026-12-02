@@ -789,3 +789,83 @@ async def test_runtime_without_relay_builds_only_the_shared_tool_client(tmp_path
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, 4)
     assert clients == [shared]
+
+
+async def test_relay_startup_alert_uses_the_relay_client_and_bypasses_proxies(
+    tmp_path, monkeypatch,
+):
+    from tests.test_relay_wiring import STARTUP_ALERT, LocalSignal
+
+    _set_relay_test_proxies(monkeypatch)
+    clients = _observe_real_clients(monkeypatch)
+    select_transport = httpx.AsyncClient._transport_for_url
+    send = httpx.AsyncClient.send
+    notify = httpx.URL(f"{BROKER}/{NOTIFY}")
+    selected = []
+    sent = []
+    carried = []
+    alert_started = asyncio.Event()
+    release_alert = asyncio.Event()
+
+    def observe_selection(client, url):
+        selected.append((url.path, client))
+        return select_transport(client, url)
+
+    async def observe_send(client, request, **kwargs):
+        sent.append((request.url.path, client))
+        return await send(client, request, **kwargs)
+
+    async def local_response(transport, request):
+        assert request.url.path == "/fixed-notify"
+        carried.append((transport, request))
+        alert_started.set()
+        await release_alert.wait()
+        return httpx.Response(200)
+
+    async def unknown_group(adapter, *args):
+        return None
+
+    monkeypatch.setattr(httpx.AsyncClient, "_transport_for_url", observe_selection)
+    monkeypatch.setattr(httpx.AsyncClient, "send", observe_send)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", local_response)
+    monkeypatch.setattr(runtime, "SignalCliRestBridge", lambda *args, **kwargs: LocalSignal())
+    monkeypatch.setattr(runtime.SignalAdapter, "read_relay_members", unknown_group)
+
+    raw = _minimal_raw(OWNER)
+    raw["signal"]["relays"] = [_relay()]
+    raw["endpoints"]["ntfy"] = {"base_url": BROKER, "topic": NOTIFY}
+    raw["audit"] = {"path": str(tmp_path / "audit.jsonl")}
+    raw["store"] = {"path": str(tmp_path / "store.db")}
+    raw["events"] = {"enabled": False}
+    app, shared = runtime.build_runtime(
+        Config.from_dict(raw, env={KEY_ENV: KEY_HEX, "NTFY_TOKEN": TOKEN}),
+    )
+    async with shared:
+        task = asyncio.create_task(app.run())
+        try:
+            await asyncio.wait_for(alert_started.wait(), 4)
+            assert len(clients) == 2
+            relay_client = clients[1]
+            assert relay_client is not shared
+            [(transport, request)] = carried
+            assert (str(request.url), request.content.decode(), request.headers["authorization"]) == (
+                str(notify), STARTUP_ALERT, f"Bearer {TOKEN}",
+            )
+            assert sent == [("/fixed-notify", relay_client)]
+            assert [client for path, client in selected if path == notify.path] == [relay_client]
+            assert transport is relay_client._transport
+            assert select_transport(relay_client, notify) is relay_client._transport
+            # The alert is still pending: the relay's client must stay open for it.
+            await asyncio.sleep(0.05)
+            assert not relay_client.is_closed
+            release_alert.set()
+            await eventually(lambda: relay_client.is_closed)
+            # Control: the shared tool client still selects the proxy for this URL.
+            assert select_transport(shared, notify) is not shared._transport
+        finally:
+            release_alert.set()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 4)
+        assert not shared.is_closed
+    assert len(carried) == 1

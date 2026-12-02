@@ -405,7 +405,7 @@ def build_runtime(config: Config) -> tuple[App, httpx.AsyncClient]:
             windows=windows,
             releaser=releaser,
             relay=(
-                _PamRelay(config, config.signal.relays[0], client, adapter, dispatcher, audit,
+                _PamRelay(config, config.signal.relays[0], adapter, dispatcher, audit,
                           acknowledgement)
                 if config.signal.relays
                 else None
@@ -442,7 +442,6 @@ class _PamRelay:
         self,
         config: Config,
         settings: RelayConfig,
-        client: httpx.AsyncClient,
         adapter: SignalAdapter,
         dispatcher: Dispatcher,
         audit: AuditLog,
@@ -450,7 +449,7 @@ class _PamRelay:
     ) -> None:
         self._config = config
         self._settings = settings
-        self._client = client
+        self._relay_client: httpx.AsyncClient | None = None
         self._adapter = adapter
         self._dispatcher = dispatcher
         self._audit = audit
@@ -464,9 +463,13 @@ class _PamRelay:
         adapter.prepare_relay(settings, self._membership)
 
     async def _alert(self, text: str) -> None:
+        # Only the relay's own client: it ignores environment proxies.
+        client = self._relay_client
+        if client is None:
+            raise RuntimeError("no Pam relay client is open")
         ntfy = self._config.ntfy
         token = self._config.secrets.ntfy_token
-        response = await self._client.post(
+        response = await client.post(
             f"{ntfy.base_url.rstrip('/')}/{ntfy.topic}",
             content=text.encode("utf-8"),
             headers={"Authorization": f"Bearer {token}"} if token else {},
@@ -478,6 +481,7 @@ class _PamRelay:
     async def run(self) -> None:
         membership = self._membership
         async with httpx.AsyncClient(trust_env=False) as relay_client:
+            self._relay_client = relay_client
             try:
                 if await membership.startup():
                     await self._run_checked(membership, relay_client)
@@ -485,6 +489,7 @@ class _PamRelay:
                 # A mismatch can schedule an alert during startup, before the
                 # membership worker that normally awaits those alerts has run.
                 await asyncio.gather(*membership._alert_tasks, return_exceptions=True)
+                self._relay_client = None
 
     async def _run_checked(
         self, membership: RelayMembership, relay_client: httpx.AsyncClient,
@@ -530,6 +535,7 @@ class _PamRelay:
             ),
             on_ack=presence.on_ack, on_text=presence.on_text,
             seed_checkpoint=checkpoint.seed,
+            confirm_checkpoint=checkpoint.confirm,
             liveness_deadline=liveness_deadline,
         )
         inbound = InboundRelay(

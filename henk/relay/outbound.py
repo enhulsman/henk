@@ -669,6 +669,7 @@ class OutboxSubscriber:
         on_ack: Callable[[str, int], Awaitable[None]] | None = None,
         on_text: Callable[[str, int], Awaitable[None]] | None = None,
         seed_checkpoint: Callable[[str], bool] | None = None,
+        confirm_checkpoint: Callable[[], bool] | None = None,
         clock: Callable[[], float] = time,
         mono_clock: Callable[[], float] = monotonic,
         timeout_ctx: Callable[[float], AbstractAsyncContextManager[Any]] = asyncio.timeout,
@@ -687,6 +688,10 @@ class OutboxSubscriber:
         if initial_offset is None and seed_checkpoint is not None:
             initial_offset = str(int(clock()) - MAX_FUTURE_MS // 1000)
             if not seed_checkpoint(initial_offset):
+                raise OutboxCheckpointError("could not establish Pam relay outbox checkpoint")
+        elif initial_offset is not None and confirm_checkpoint is not None:
+            # A restart after a failed directory sync can still see the file.
+            if not confirm_checkpoint():
                 raise OutboxCheckpointError("could not establish Pam relay outbox checkpoint")
         self._has_resume_point = initial_offset is not None
         if stream is None:

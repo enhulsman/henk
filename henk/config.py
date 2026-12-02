@@ -1377,6 +1377,12 @@ def _validate_relay_ntfy(
         ("events.handoffs_topic", events.handoffs_topic),
         ("sessions.topic", sessions.topic),
     ):
+        if not isinstance(topic_list, str) and key != "sessions.topic":
+            # A YAML list or mapping would be stringified into the request path.
+            raise ConfigError(
+                f"{key} ({topic_list}) is not a plain ntfy topic name — use letters, "
+                "digits, - and _ only while signal.relays is set"
+            )
         if not isinstance(topic_list, str) or not topic_list.strip():
             continue
         for name in topic_list.split(","):
