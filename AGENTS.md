@@ -53,11 +53,14 @@ instead of embedding it. Governance and the public-flip milestone live in
 
 ## Security posture (inherited, non-negotiable)
 
-- DM-allowlisted to the owner only; unknown senders get nothing.
+- DM-allowlisted to the owner only; unknown senders get nothing. One exception: the
+  owner's text in one configured Signal group, and his reactions on Pam's messages
+  there, are relayed to Pam and never reach Henk's model.
 - Read-only toolset by default; every mutation (Taiga writes, todo changes, anything)
   requires inline human approval.
 - Runs containerized with scoped tokens only — no `~/.ssh`, no broad API keys,
-  no work/Anamata credentials or data, ever (Tier W).
+  no work/Anamata credentials, ever; work text only as Pam-relay traffic in transit,
+  never read by the model, stored, recorded or logged (Tier W).
 - Own least-privilege Tailscale ACL tag; loopback/tailnet bind only; never public.
 - No third-party skill marketplaces.
 

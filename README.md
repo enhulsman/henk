@@ -37,8 +37,9 @@ for the full design; this README is the operator runbook.
 ## Security posture (inherited, non-negotiable)
 
 - **Owner-only.** Only the configured owner's DMs are processed; everything else
-  (strangers, groups) is dropped silently and logged. Empty/unknown senders can
-  never match.
+  (strangers, groups) is dropped silently and logged, except the owner's plain text
+  in the one configured Pam group and his reactions on Pam's messages there, which
+  are relayed to Pam unread. Empty/unknown senders can never match.
 - **Closed toolset.** The agent can call *only* the registered Henk tools. Every
   host-touching SDK built-in is stripped, and a default-deny permission callback
   denies anything not in the registry — so an unknown/built-in tool is refused
@@ -66,7 +67,7 @@ for the full design; this README is the operator runbook.
 - **Least-privilege network.** Own tailnet identity (`tag:henk`) with egress only
   to the four service ports it uses; no inbound; no SSH.
 - **Scoped secrets only.** No `~/.ssh`, no broad API keys, no work/Anamata
-  credentials or data (Tier W), ever.
+  credentials, ever. Work text appears only as Pam-relay traffic in transit (Tier W).
 
 ## Architecture
 
@@ -76,6 +77,7 @@ flowchart LR
   bridge <--> adapter[Signal adapter]
   adapter --> allow{Owner allowlist}
   allow -- stranger/group --> drop[(drop + log)]
+  adapter -- owner text in Pam group --> relay[Pam relay\nntfy pam-inbox / pam-outbox]
   allow -- owner --> disp[Dispatcher]
   disp --> gate[Approval gate]
   disp --> core[Agent core\nserial, per-conversation session]
@@ -96,7 +98,8 @@ With `signal.acknowledge_owner` on (the default), the owner sees each message ma
 A triage that will be sent to the owner shows "typing" too, from before its incident session
 starts until the triage message lands; a triage the alert cap suppresses shows none, and
 neither do commands. Typing pauses while Henk waits on an approval.
-Strangers and group messages get nothing more than before: no receipt, no typing, no reply.
+Strangers and other group messages get nothing more than before: no receipt, no typing, no reply.
+A message in the Pam group is marked read once Pam has picked it up, and never shows typing.
 
 An approval prompt names the action in plain words, then the tool, then each value
 between `<<<` and `>>>` (the form with `signal.styled_prompts` off, the default):
@@ -153,6 +156,9 @@ their catch-up summaries do **not** consume the incident cap; they are bounded
 instead by the reminders capability's own pending cap. System-scheduled digests,
 heartbeats and "all is well" messages remain banned in so many words — with
 nothing scheduled and nothing wrong, Henk sends nothing at all.
+
+Messages in the Pam group are Pam's and fall outside these classes. Henk's own
+lines there are three fixed sentences: not answering, not passed, lost.
 
 **Triage arc (contract):** every unprompted incident message ends with
 (a) a diagnosis + explicit confidence, (b) a suggested fix, (c) a pickup path
@@ -719,7 +725,12 @@ Set `signal.account` in `config.yaml` to `<NUMBER>`.
   With owner acknowledgement on, a delivered-but-never-read DM means the allowlist dropped
   it, or the receipt failed; the log says which.
 - [ ] **Stranger silence** — a non-owner DM gets no reply (log shows the drop).
-- [ ] **Group ignored** — a group message (even containing the owner) is dropped.
+- [ ] **Group ignored** — a message in any group other than the Pam group (even from
+  the owner) is dropped.
+- [ ] **Pam group, stranger** — a non-owner's message in the Pam group is dropped.
+- [ ] **Pam group, owner** — the owner's text reaches Pam, turns read on her ack, gets
+  a reply, and a canary string is absent from the audit log, store and `docker logs`.
+- [ ] **Pam group, photo** — a photo gets the not-passed line.
 - [ ] **Closed toolset** — confirm a built-in (e.g. asking Henk to "run a shell
   command") is refused; verify no built-in is callable in the real SDK session.
 - [ ] **Each tool** answers a real question.
