@@ -46,20 +46,22 @@ logger = logging.getLogger("henk.audit")
 #: carry a title, a message or a payload. `transition` gains `created` for calendar
 #: records; the reminder branch re-pins reminder records to their v5 values. No v5
 #: field changes, and rehydration reads only event-triage session records.
-SCHEMA_VERSION = 6
+#: v7: the metadata-only `relay` record type (pam-group-relay D11).
+SCHEMA_VERSION = 7
 
 _SCHEMA_DIR = Path(__file__).resolve().parent / "schema"
 
 #: The current schema, matching :data:`SCHEMA_VERSION`. Historical versions stay
 #: committed so records that declare an older version still validate (audit-log
 #: spec: prior schema versions remain readable).
-AUDIT_SCHEMA_PATH = _SCHEMA_DIR / "audit-record.v6.schema.json"
+AUDIT_SCHEMA_PATH = _SCHEMA_DIR / "audit-record.v7.schema.json"
 AUDIT_SCHEMA_V1_PATH = _SCHEMA_DIR / "audit-record.v1.schema.json"
 AUDIT_SCHEMA_V2_PATH = _SCHEMA_DIR / "audit-record.v2.schema.json"
 AUDIT_SCHEMA_V3_PATH = _SCHEMA_DIR / "audit-record.v3.schema.json"
 AUDIT_SCHEMA_V4_PATH = _SCHEMA_DIR / "audit-record.v4.schema.json"
 AUDIT_SCHEMA_V5_PATH = _SCHEMA_DIR / "audit-record.v5.schema.json"
-AUDIT_SCHEMA_V6_PATH = AUDIT_SCHEMA_PATH
+AUDIT_SCHEMA_V6_PATH = _SCHEMA_DIR / "audit-record.v6.schema.json"
+AUDIT_SCHEMA_V7_PATH = AUDIT_SCHEMA_PATH
 
 #: Owner-command receipts carry a bounded effect summary — a receipt is evidence,
 #: not a transcript, and the audit log is not a place to spill free text.

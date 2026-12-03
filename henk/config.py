@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
@@ -23,6 +24,7 @@ from henk.calendar.token import (
     parse_service_account_key,
 )
 from henk.channel.base import MAX_CODE_POINT_BYTES
+from henk.relay import envelope
 
 
 #: The liveness deadline must be at least this whole multiple of the server's
@@ -387,6 +389,17 @@ class ReplayConfig:
 
 
 @dataclass(frozen=True)
+class RelayConfig:
+    name: str
+    group_id: str = field(repr=False)
+    members: tuple[str, ...] = field(repr=False)
+    ack_timeout_seconds: float = 60
+    silence_minutes: float = 7
+    guard_max_envelopes: int = 30
+    guard_window_minutes: float = 10
+
+
+@dataclass(frozen=True)
 class SignalConfig:
     bridge_url: str  # e.g. http://signal-cli-rest-api:8080 (compose-internal only)
     account: str  # Henk's dedicated Signal number
@@ -421,6 +434,7 @@ class SignalConfig:
     #: passes (task 7.2); ``false`` is also the rollback, and sends the unstyled
     #: delimiter form. Must be a real boolean, like ``acknowledge_owner``.
     styled_prompts: bool = False
+    relays: tuple[RelayConfig, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -816,6 +830,7 @@ class RemindersConfig:
 #: ``build_runtime`` removes it from ``os.environ`` once config has decoded it, so
 #: the SDK's CLI subprocess never inherits it.
 GOOGLE_CALENDAR_KEY_ENV = "GOOGLE_CALENDAR_SA_KEY_B64"
+PAM_RELAY_HMAC_KEY_ENV = "PAM_RELAY_HMAC_KEY"
 
 
 @dataclass(frozen=True)
@@ -830,6 +845,10 @@ class Secrets:
     #: from ``repr`` so printing the config can never print it (D1); the key
     #: object's own ``repr`` is redacted as well.
     google_calendar_key: ServiceAccountKey | None = field(default=None, repr=False)
+
+    #: The Pam relay's HMAC key, decoded, and ``None`` unless a relay is configured
+    #: (pam-group-relay task 3.1). Out of ``repr`` like the calendar key.
+    pam_relay_hmac_key: bytes | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(
@@ -856,6 +875,14 @@ def _calendar_key(env: Mapping[str, str]) -> ServiceAccountKey:
             "to the base64 of the henk service account's JSON key (task 8.3), or "
             "set calendar.enabled to false."
         ) from None
+
+
+def _relay_hmac_key(env: Mapping[str, str]) -> bytes:
+    try:
+        return envelope.parse_key(env.get(PAM_RELAY_HMAC_KEY_ENV))
+    except ValueError:
+        pass
+    raise ConfigError(f"{PAM_RELAY_HMAC_KEY_ENV} must be 64 hexadecimal characters")
 
 
 @dataclass(frozen=True)
@@ -889,8 +916,31 @@ class Config:
         cls, path: str | Path, env: Mapping[str, str] | None = None
     ) -> "Config":
         env = os.environ if env is None else env
-        raw = yaml.safe_load(Path(path).read_text()) or {}
-        return cls.from_dict(raw, env)
+        try:
+            source = Path(path).read_text(encoding="utf-8")
+        except UnicodeError:
+            source = None
+        if source is None:
+            raise ConfigError("configuration file is not valid UTF-8")
+
+        message = "invalid configuration YAML"
+        try:
+            raw = yaml.safe_load(source)
+        except yaml.MarkedYAMLError as error:
+            mark = error.problem_mark
+            if mark is not None:
+                message += f" (line {mark.line + 1}, column {mark.column + 1})"
+        except Exception:
+            # Parser and constructor exceptions can carry relay identifiers.
+            pass
+        else:
+            try:
+                return cls.from_dict(raw or {}, env)
+            except Exception as error:
+                if not _load_error_exposes_relay_identifier(error, raw):
+                    raise
+            message = "invalid configuration value"
+        raise ConfigError(message)
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any], env: Mapping[str, str]) -> "Config":
@@ -1068,6 +1118,11 @@ class Config:
                 "sessions", sessions_sec, SessionsConfig, _SESSIONS_SETTINGS
             ),
         )
+        raw_relays = signal_sec.get("relays", [])
+        if isinstance(raw_relays, list) and raw_relays:
+            # Give a relay topic its specific refusal even in a sessions topic
+            # list, which is also forbidden by the single-topic check below.
+            _validate_relay_ntfy(ntfy_sec.get("base_url"), events, sessions)
         _validate_sessions_settings(sessions)
 
         calendar = _calendar_settings(_optional_section(raw, "calendar", CalendarConfig))
@@ -1102,9 +1157,14 @@ class Config:
             agent_sec, "thinking", AgentConfig.thinking, THINKING_MODES, "agent"
         )
 
+        owner_id = require_nonempty(owner_sec, "id", "owner")
+        relays = _relay_settings(raw_relays, owner_id)
+        secrets = Secrets.from_env(env, calendar_enabled=calendar.enabled)
+        if relays:
+            secrets = dataclasses.replace(secrets, pam_relay_hmac_key=_relay_hmac_key(env))
         config = cls(
             owner=OwnerConfig(
-                id=require_nonempty(owner_sec, "id", "owner"),
+                id=owner_id,
                 timezone=_require_owner_timezone(owner_sec, reminders, calendar),
             ),
             agent=AgentConfig(
@@ -1150,7 +1210,7 @@ class Config:
             signal=SignalConfig(
                 bridge_url=require_nonempty(signal_sec, "bridge_url", "signal"),
                 account=require_nonempty(signal_sec, "account", "signal"),
-                safe_length=_require_safe_length(signal_sec),
+                safe_length=_require_safe_length(signal_sec, relay_configured=bool(relays)),
                 # Pinned here as well as on the dataclass: this section reads
                 # inline literals, so the dataclass default alone does not
                 # determine what production gets. rp5's config.yaml is locally
@@ -1187,6 +1247,7 @@ class Config:
                     signal_sec.get("styled_prompts", SignalConfig.styled_prompts),
                     "signal.styled_prompts",
                 ),
+                relays=relays,
             ),
             gatus=endpoint("gatus"),
             prometheus=endpoint("prometheus"),
@@ -1215,13 +1276,172 @@ class Config:
             calendar=calendar,
             triage_recording=triage_recording,
             replay=replay,
-            secrets=Secrets.from_env(env, calendar_enabled=calendar.enabled),
+            secrets=secrets,
         )
+        if relays and config.owner.id == config.signal.account:
+            raise ConfigError("owner.id and signal.account must differ when a relay is configured")
         # Post-assembly on purpose: the two values it relates deliberately live in
         # different sections (the interval describes the server, the deadline
         # describes Henk), so neither section's builder can see both.
         _validate_liveness_ordering(config)
         return config
+
+
+def _load_error_exposes_relay_identifier(error: Exception, raw: Any) -> bool:
+    # Read the declared identifiers from YAML even if validation never reached
+    # the relay entry. Only explicit members are private at this boundary.
+    signal = raw.get("signal") if isinstance(raw, Mapping) else None
+    relays = signal.get("relays") if isinstance(signal, Mapping) else None
+    spellings = {
+        spelling
+        for value in _raw_relay_identifiers(relays)
+        for spelling in (value, repr(value)[1:-1], ascii(value)[1:-1])
+    }
+    if not spellings:
+        return False
+
+    # A suppressed context remains accessible on the exception object.
+    pending: list[BaseException | None] = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        # Each argument on its own: the tuple's punctuation is not content.
+        rendered = [str(current)]
+        for argument in current.args:
+            rendered += [str(argument), repr(argument)]
+        if any(value in text for text in rendered for value in spellings):
+            return True
+        pending.extend((current.__cause__, current.__context__))
+    return False
+
+
+def _raw_relay_identifiers(relays: Any) -> set[str]:
+    """Find explicit identifiers even when the relay settings have the wrong shape.
+
+    Private is every string that is a ``group_id`` value, or that sits anywhere
+    below a ``members`` key: list items, set items, mapping keys and values.
+    """
+    identifiers: set[str] = set()
+    pending: list[tuple[Any, bool]] = [(relays, False)]
+    seen: set[tuple[int, bool]] = set()
+    while pending:
+        entry, private = pending.pop()
+        if isinstance(entry, str):
+            if private and entry:
+                identifiers.add(entry)
+            continue
+        if not isinstance(entry, (Mapping, list, tuple, set, frozenset)):
+            continue
+        if (id(entry), private) in seen:
+            continue
+        seen.add((id(entry), private))  # YAML aliases may refer to an enclosing container.
+        if isinstance(entry, Mapping):
+            for key, value in entry.items():
+                if private:
+                    pending.append((key, True))
+                if key == "group_id":
+                    if isinstance(value, str):
+                        pending.append((value, True))
+                    else:
+                        pending.append((value, private))
+                else:
+                    pending.append((value, private or key == "members"))
+        else:
+            pending.extend((item, private) for item in entry)
+    return identifiers
+
+
+_RELAY_TIMING_FIELDS = (
+    "ack_timeout_seconds",
+    "silence_minutes",
+    "guard_max_envelopes",
+    "guard_window_minutes",
+)
+
+
+def _validate_relay_ntfy(
+    configured_url: Any, events: EventsConfig, sessions: SessionsConfig
+) -> None:
+    relay_url = "http://vps:2586"
+    if configured_url not in (relay_url, f"{relay_url}/"):
+        raise ConfigError(
+            f"endpoints.ntfy.base_url must be {relay_url} while signal.relays is set "
+            "— relay text stays on the tailnet"
+        )
+
+    for key, topic_list in (
+        ("events.events_topic", events.events_topic),
+        ("events.handoffs_topic", events.handoffs_topic),
+        ("sessions.topic", sessions.topic),
+    ):
+        if not isinstance(topic_list, str) and key != "sessions.topic":
+            # A YAML list or mapping would be stringified into the request path.
+            raise ConfigError(
+                f"{key} ({topic_list}) is not a plain ntfy topic name — use letters, "
+                "digits, - and _ only while signal.relays is set"
+            )
+        if not isinstance(topic_list, str) or not topic_list.strip():
+            continue
+        for name in topic_list.split(","):
+            topic = name.strip()
+            if re.fullmatch(r"[A-Za-z0-9_-]+", topic) is None:
+                raise ConfigError(
+                    f"{key} ({topic}) is not a plain ntfy topic name — use letters, "
+                    "digits, - and _ only while signal.relays is set"
+                )
+            if topic in (envelope.INBOX, envelope.OUTBOX):
+                raise ConfigError(
+                    f"{key} ({topic}) is a Pam relay topic — nothing else may subscribe to "
+                    f"{envelope.INBOX} or {envelope.OUTBOX} while signal.relays is set"
+                )
+
+
+def _relay_settings(raw: Any, owner_id: str) -> tuple[RelayConfig, ...]:
+    if not isinstance(raw, list):
+        raise ConfigError("signal.relays must be a list")
+    if len(raw) > 1:
+        raise ConfigError("signal.relays allows at most one entry in this version")
+    if not raw:
+        return ()
+
+    (entry,) = raw
+    if not isinstance(entry, Mapping):
+        raise ConfigError("signal.relays entry must be a mapping")
+    if entry.keys() - {"name", "group_id", "members", *_RELAY_TIMING_FIELDS}:
+        raise ConfigError("signal.relays entry has an unknown key")
+    if entry.get("name") != "pam":
+        raise ConfigError("signal.relays entry name must be pam")
+
+    group_id = entry.get("group_id")
+    if not isinstance(group_id, str) or not group_id.strip():
+        raise ConfigError("signal.relays group_id must be a non-empty string")
+    members = entry.get("members", [owner_id])
+    if not isinstance(members, list) or any(
+        not isinstance(member, str) or not member.strip() for member in members
+    ):
+        raise ConfigError("signal.relays members must be a list of non-empty identities")
+    if owner_id not in members:
+        raise ConfigError("signal.relays members must include the owner")
+
+    timings = {}
+    for name in _RELAY_TIMING_FIELDS:
+        value = entry.get(name, getattr(RelayConfig, name))
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not 0 < value < math.inf
+        ):
+            raise ConfigError(f"signal.relays {name} must be a positive finite number")
+        timings[name] = value
+    count = timings["guard_max_envelopes"]
+    if type(count) is not int or count > 30:
+        raise ConfigError("signal.relays guard_max_envelopes must be a whole number at most 30")
+    if timings["guard_window_minutes"] < 10:
+        raise ConfigError("signal.relays guard_window_minutes must be at least 10")
+    return (RelayConfig("pam", group_id, tuple(members), **timings),)
 
 
 #: Each delivery setting and the coercion its value takes. A table rather than nine
@@ -1768,8 +1988,8 @@ def _optional_section(
     return value
 
 
-def _require_safe_length(signal_sec: Mapping[str, Any]) -> int:
-    """Refuse a safe length too small to hold a single code point.
+def _require_safe_length(signal_sec: Mapping[str, Any], *, relay_configured: bool) -> int:
+    """Require room for a single code point, or a full relay part when enabled.
 
     The splitter measures UTF-8 bytes and guarantees both that it never divides a
     code point and that concatenating its chunks reproduces the input. Below the
@@ -1778,6 +1998,11 @@ def _require_safe_length(signal_sec: Mapping[str, Any]) -> int:
     making no progress on the production send path.
     """
     value = int(signal_sec.get("safe_length", SignalConfig.safe_length))
+    if relay_configured and value < envelope.MAX_TEXT_BYTES:
+        raise ConfigError(
+            f"signal.safe_length ({value}) must be at least {envelope.MAX_TEXT_BYTES} bytes "
+            "while signal.relays is set — one relay part must fit in one Signal message"
+        )
     if value < MAX_CODE_POINT_BYTES:
         raise ConfigError(
             f"signal.safe_length ({value}) must be at least "

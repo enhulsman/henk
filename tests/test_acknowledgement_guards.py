@@ -266,9 +266,16 @@ async def test_the_channel_reference_is_never_audited_persisted_sent_or_put_in_a
 async def test_a_stranger_and_a_group_message_get_nothing_end_to_end(
     tmp_path: Path, caplog
 ):
+    from unittest.mock import Mock
+
+    from henk.config import RelayConfig
+    from tests.test_config_relay import GROUP_ID
+
     # Scenario: Stranger gets nothing with acknowledgement enabled. The owner DM
     # comes last, so the drive's stop condition is reached only after both drops.
     owner_ts = 1700000000303
+    stranger_group = _group("stranger relay text", 1700000000304, source=STRANGER)
+    stranger_group["envelope"]["dataMessage"]["groupInfo"]["groupId"] = GROUP_ID
     script = [
         _dm("hello from a stranger", 1700000000301, source=STRANGER),
         _group("hello group", 1700000000302),
@@ -302,6 +309,36 @@ async def test_a_stranger_and_a_group_message_get_nothing_end_to_end(
         f"dropped message from non-owner sender={STRANGER}",
         f"dropped group message from sender={OWNER}",
     ]
+
+
+    caplog.clear()
+    enabled = _harness(tmp_path / "relay-enabled", [
+        *script[:-1], stranger_group, script[-1],
+    ])
+    enabled.app._adapter._relay = RelayConfig("pam", GROUP_ID, (OWNER,))
+    dispatcher = enabled.app._dispatcher
+    relay = dispatcher._relay = Mock()
+    gate = dispatcher._gate
+    gate.deliver = Mock(wraps=gate.deliver)
+    gate.deliver_reaction = Mock(wraps=gate.deliver_reaction)
+    with caplog.at_level(logging.WARNING, logger=ALLOWLIST_LOGGER):
+        await _drive(enabled, _stopped(enabled))
+    assert relay.mock_calls == []
+    assert dispatcher.relay_queue.empty()
+    gate.deliver.assert_not_called()
+    gate.deliver_reaction.assert_not_called()
+    assert enabled.bridge.receipts == bridge.receipts
+    assert enabled.bridge.typing == bridge.typing
+    assert enabled.bridge.ack_attempts == bridge.ack_attempts
+    assert enabled.bridge.sends == bridge.sends
+    [enabled_session] = enabled.factory.created
+    assert enabled_session.turns == session.turns
+    assert [r.getMessage() for r in caplog.records if r.name == ALLOWLIST_LOGGER] == [
+        f"dropped message from non-owner sender={STRANGER}",
+        f"dropped group message from sender={OWNER}",
+        f"dropped group message from sender={STRANGER}",
+    ]
+    assert "stranger relay text" not in caplog.text
 
 
 # --- 8.5 Acknowledgements are not messages ----------------------------------

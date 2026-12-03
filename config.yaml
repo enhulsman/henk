@@ -41,6 +41,21 @@ signal:
   # monospace values). Off until the live crafted-value check; `false` sends the
   # unstyled `<<< >>>` form and is the rollback.
   styled_prompts: false
+  relays: [] # Absent or empty keeps the relay off. Real values belong on rp5.
+  # Example (replace relays: [] to enable):
+  # relays:
+  #   - name: pam
+  #     # The group's internal_id from the bridge's group list (the form a received
+  #     # message carries), not its "group...." id; Henk derives the send form.
+  #     group_id: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+  #     # Omit to allow only the owner besides Henk. Each person once, as a
+  #     # number or a UUID; the owner in the form owner.id has.
+  #     members:
+  #       - "+31600000000"
+  #     ack_timeout_seconds: 60
+  #     silence_minutes: 7
+  #     guard_max_envelopes: 30
+  #     guard_window_minutes: 10
 
 agent:
   model: "claude-sonnet-5"

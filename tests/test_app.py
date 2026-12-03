@@ -96,9 +96,32 @@ async def _cancel(task):
 
 
 async def test_stranger_dropped_before_reaching_core():
+    from unittest.mock import Mock
+
+    from henk.config import RelayConfig
+    from tests.test_config_relay import GROUP_ID
+
     channel, gate, factory, core, dispatcher, spy = _wire()
+    relay = dispatcher._relay = Mock()
+    gate.has_pending = Mock(wraps=gate.has_pending)
     await dispatcher.on_inbound(_msg("hello", sender="+31699999999"))
     await dispatcher.on_inbound(_msg("hi", is_group=True))  # group, even from owner
+    adapter = SignalAdapter(
+        FakeBridge(), account=ACCOUNT, owner=OWNER,
+        relay=RelayConfig("pam", GROUP_ID, (OWNER,)),
+    )
+    stranger = adapter._convert({
+        "envelope": {"source": STRANGER, "dataMessage": {
+            "message": "should disappear", "timestamp": 1700000000103,
+            "groupInfo": {"groupId": GROUP_ID},
+        }},
+    })
+    assert isinstance(stranger, InboundMessage) and stranger.is_group
+    await dispatcher.on_inbound(stranger)
+    assert relay.mock_calls == []
+    gate.has_pending.assert_not_called()
+    assert dispatcher.relay_queue.empty()
+    assert core._queue.empty()
     assert factory.created == 0  # no session ever created
     assert channel.sent == []  # no reply of any kind
 
@@ -368,6 +391,11 @@ async def test_disabled_acknowledgement_sends_nothing_and_changes_nothing(wiring
 
 
 async def test_stranger_gets_nothing_with_acknowledgement_enabled(caplog):
+    from unittest.mock import Mock
+
+    from henk.config import RelayConfig
+    from tests.test_config_relay import GROUP_ID
+
     # Scenario: Stranger gets nothing with acknowledgement enabled — the one that
     # matters. Converted by the real adapter, so each message carries the
     # reference a misplaced receipt would use.
@@ -379,6 +407,15 @@ async def test_stranger_gets_nothing_with_acknowledgement_enabled(caplog):
                                       "groupInfo": {"groupId": "g1"}}}},
     ]
     w = _wire_ack(script=script)
+    w.adapter._relay = RelayConfig("pam", GROUP_ID, (OWNER,))
+    relay = w.dispatcher._relay = Mock()
+    w.gate.has_pending = Mock(wraps=w.gate.has_pending)
+    stranger = w.adapter._convert({
+        "envelope": {"source": STRANGER, "dataMessage": {
+            "message": "should disappear", "timestamp": 1700000000103,
+            "groupInfo": {"groupId": GROUP_ID},
+        }},
+    })
     messages = await asyncio.wait_for(_received(w.adapter, 2), FAIL_FAST)
     assert [m.channel_ref for m in messages] == ["1700000000101", "1700000000102"]
     assert messages[0].sender == STRANGER and not messages[0].is_group
@@ -389,12 +426,22 @@ async def test_stranger_gets_nothing_with_acknowledgement_enabled(caplog):
         with caplog.at_level(logging.WARNING, logger=ALLOWLIST_LOGGER):
             for message in messages:
                 await asyncio.wait_for(w.dispatcher.on_inbound(message), FAIL_FAST)
+            enabled_lines = [
+                r.getMessage() for r in caplog.records if r.name == ALLOWLIST_LOGGER
+            ]
+            assert isinstance(stranger, InboundMessage) and stranger.is_group
+            await asyncio.wait_for(w.dispatcher.on_inbound(stranger), FAIL_FAST)
             for _ in range(50):  # a queued turn would have started by now
                 await asyncio.sleep(0)
     finally:
         await _cancel(worker)
-    enabled_lines = [r.getMessage() for r in caplog.records if r.name == ALLOWLIST_LOGGER]
-
+    assert [r.getMessage() for r in caplog.records if r.name == ALLOWLIST_LOGGER] == [
+        *enabled_lines, f"dropped group message from sender={STRANGER}",
+    ]
+    assert "should disappear" not in caplog.text
+    assert relay.mock_calls == []
+    w.gate.has_pending.assert_not_called()
+    assert w.dispatcher.relay_queue.empty()
     assert w.bridge.receipts == []
     assert w.bridge.typing == []
     assert w.bridge.sends == []

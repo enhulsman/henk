@@ -280,12 +280,15 @@ def test_the_secret_set_is_unchanged():
     # lives on the workstation and Henk reads the topic with the ntfy token it
     # already holds. The one later addition is maintenance-calendar's key (task
     # 1.2), decoded only when the calendar is enabled; no session field joins it.
+    # pam-group-relay added the relay's HMAC key (task 3.1), None unless a relay is
+    # configured.
     assert {f.name for f in dataclasses.fields(Secrets)} == {
         "anthropic_credential",
         "taiga_token",
         "todo_token",
         "ntfy_token",
         "google_calendar_key",
+        "pam_relay_hmac_key",
     }
     assert set(inspect.signature(Secrets.from_env).parameters) == {
         "env",

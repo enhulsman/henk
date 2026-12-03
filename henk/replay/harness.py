@@ -48,7 +48,7 @@ import json
 import logging
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 import httpx
 
@@ -112,6 +112,12 @@ class NullChannel:
 
     async def send_proactive(self, text: str, *, failure_notice: str | None = None) -> Any:
         self.attempts.append("send_proactive")
+        raise ReplayIsolationError("a replay sends nothing over the channel")
+
+    async def send_relay(
+        self, text: str, *, check_first_send: Callable[[], None] | None = None,
+    ) -> Any:
+        self.attempts.append("send_relay")
         raise ReplayIsolationError("a replay sends nothing over the channel")
 
     async def send_prompt(self, prompt: Any) -> Any:

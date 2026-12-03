@@ -41,6 +41,7 @@ from tests.conftest import FakeBridge
 from tests.test_approval_reactions import ARGS, LabelledTool, PromptChannel
 from tests.test_gate_authorization import SpyRecorder
 from tests.test_prompt_rendering import CAL_PROMPT
+from tests.test_relay_adapter import GROUP_ID, assert_dropped, assert_relay_type, relay_adapter
 
 OWNER = "+31600000000"
 ACCOUNT = "+31611111111"
@@ -85,6 +86,12 @@ def _reaction_env(
             "dataMessage": data,
         }
     }
+
+
+def _relay_reaction_env(**options):
+    envelope = _reaction_env(group=True, **options)
+    envelope["envelope"]["dataMessage"]["groupInfo"]["groupId"] = GROUP_ID
+    return envelope
 
 
 def _dm(text: str, timestamp: int, *, source: str = OWNER) -> dict:
@@ -201,6 +208,14 @@ async def test_only_target_author_number_binds_the_target(number, author, uuid):
     assert isinstance(item, InboundReaction)
     assert item.target_ref is None
 
+    adapter = relay_adapter(FakeBridge(), owner=OWNER, account=ACCOUNT)
+    item = adapter._convert(
+        _relay_reaction_env(target_author_number=number, target_author=author, target_author_uuid=uuid)
+    )
+    assert_dropped(item, owner=OWNER)
+    if isinstance(item, InboundReaction):
+        assert item.target_ref is None
+
 
 @pytest.mark.parametrize("target_ts", [..., None, 0, True, "abc", -5], ids=repr)
 async def test_a_reaction_without_a_usable_target_timestamp_has_no_target(target_ts):
@@ -219,6 +234,11 @@ async def test_a_group_reaction_is_flagged():
     item = await _converted(_reaction_env(group=True))
     assert isinstance(item, InboundReaction)
     assert item.is_group is True
+
+    bridge = FakeBridge([_relay_reaction_env()], hold_open=True)
+    [item] = await _first(relay_adapter(bridge, owner=OWNER, account=ACCOUNT))
+    assert_relay_type(item, "RelayReaction")
+    assert item.emoji == THUMBS_UP
 
 
 async def test_skin_tones_are_passed_through_for_the_gate_to_normalise():
@@ -261,6 +281,12 @@ def test_a_group_reaction_from_the_owner_is_dropped_and_logged(caplog):
     assert allowed is False
     assert any("group" in r.getMessage() for r in caplog.records)
 
+    adapter = relay_adapter(FakeBridge(), owner=OWNER, account=ACCOUNT)
+    with caplog.at_level(logging.WARNING, logger=ALLOWLIST_LOGGER):
+        item = adapter._convert(_relay_reaction_env())
+    assert_relay_type(item, "RelayReaction")
+    assert THUMBS_UP not in caplog.text
+
 
 def test_a_senderless_reaction_never_matches_the_owner():
     assert AllowlistFilter(OWNER).allows(_reaction(sender="")) is False
@@ -301,13 +327,22 @@ class SpyCore:
 
 @pytest.mark.parametrize(
     "reaction",
-    [_reaction(sender=STRANGER), _reaction(is_group=True), _reaction(sender="")],
-    ids=["stranger", "owner-in-a-group", "senderless"],
+    [_reaction(sender=STRANGER), _reaction(is_group=True), _reaction(sender=""), None],
+    ids=["stranger", "owner-in-a-group", "senderless", "relay-configured"],
 )
 async def test_a_non_owner_or_group_reaction_reaches_neither_gate_nor_core(reaction, caplog):
     # Scenarios: Reactions from anyone but the owner; Unknown sender reacts.
     gate, core = SpyGate(pending=True), SpyCore()
     dispatcher = Dispatcher(AllowlistFilter(OWNER), gate, core)
+    if reaction is None:
+        bridge = FakeBridge([_relay_reaction_env()], hold_open=True)
+        [item] = await _first(relay_adapter(bridge, owner=OWNER, account=ACCOUNT))
+        assert_relay_type(item, "RelayReaction")
+        await asyncio.wait_for(dispatcher.on_inbound(item), FAIL_FAST)
+        assert gate.reactions == [] and gate.texts == []
+        assert core.submitted == []
+        return
+
     with caplog.at_level(logging.WARNING, logger=ALLOWLIST_LOGGER):
         await asyncio.wait_for(dispatcher.on_inbound(reaction), FAIL_FAST)
     assert gate.reactions == [] and gate.texts == []

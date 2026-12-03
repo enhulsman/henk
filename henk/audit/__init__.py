@@ -8,7 +8,8 @@ depends on a graceful session close or on event intake being enabled — and one
 transaction commits so the log never claims a transition the store did not make;
 one ``calendar`` record per confirmed calendar insert; and ``hold`` /
 ``hold-release`` records for alerts held during a maintenance window, none of them
-carrying a title or payload. The *application* writes these, never the model
+carrying a title or payload. The Pam relay writes metadata-only ``relay`` receipts
+when it knows the outcome. The *application* writes these, never the model
 (design D8). The record schema is a committed JSON Schema
 document (:mod:`henk.audit.schema`) so another project can validate its own
 records against it. Audit write failures are loud (ERROR) but never block
@@ -23,6 +24,7 @@ from henk.audit.logger import (
     AUDIT_SCHEMA_V4_PATH,
     AUDIT_SCHEMA_V5_PATH,
     AUDIT_SCHEMA_V6_PATH,
+    AUDIT_SCHEMA_V7_PATH,
     DETAIL_MAX_CHARS,
     SCHEMA_VERSION,
     AuditLog,
@@ -42,6 +44,7 @@ from henk.audit.logger import (
     session_record,
     suppression_record,
 )
+from henk.audit.relay import RelayReceipts
 
 __all__ = [
     "AUDIT_SCHEMA_PATH",
@@ -51,12 +54,14 @@ __all__ = [
     "AUDIT_SCHEMA_V4_PATH",
     "AUDIT_SCHEMA_V5_PATH",
     "AUDIT_SCHEMA_V6_PATH",
+    "AUDIT_SCHEMA_V7_PATH",
     "CalendarReceipts",
     "DETAIL_MAX_CHARS",
     "HoldReceipts",
     "MutationReceipts",
     "REMINDER_INITIATORS",
     "REMINDER_TRANSITIONS",
+    "RelayReceipts",
     "ReminderReceipts",
     "SCHEMA_VERSION",
     "AuditLog",

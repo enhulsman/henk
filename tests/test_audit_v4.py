@@ -50,9 +50,9 @@ def _validate(record) -> None:
 
 def test_the_v4_document_stays_committed_and_pins_version_four():
     # Was "the current version is four". triage-quality moved the current version to
-    # 5 and maintenance-calendar to 6 (tests/test_audit_v6.py pins it); the v4
-    # document stays, under its own name.
-    assert SCHEMA_VERSION == 6
+    # 5, maintenance-calendar to 6, and pam-group-relay to 7. The v4 document
+    # stays, under its own name.
+    assert SCHEMA_VERSION == 7
     assert AUDIT_SCHEMA_V4_PATH != AUDIT_SCHEMA_PATH
     assert AUDIT_SCHEMA_V4_PATH.name == "audit-record.v4.schema.json"
     assert V4_SCHEMA["properties"]["schema_version"]["const"] == 4

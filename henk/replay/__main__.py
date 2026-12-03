@@ -64,7 +64,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence, TextIO
 
-from henk.config import GOOGLE_CALENDAR_KEY_ENV, Config
+from henk.config import GOOGLE_CALENDAR_KEY_ENV, PAM_RELAY_HMAC_KEY_ENV, Config
 from henk.replay import compare as compare_mod
 from henk.replay import grade as grade_mod
 from henk.replay.case import iso
@@ -322,6 +322,9 @@ def main(
         # command can start the SDK's CLI subprocess, which inherits os.environ:
         # the same rule, and the same unconditional pop, as `build_runtime`.
         os.environ.pop(GOOGLE_CALENDAR_KEY_ENV, None)
+        # The Pam relay key likewise: replay never relays, and its SDK subprocess
+        # must not inherit the key either.
+        os.environ.pop(PAM_RELAY_HMAC_KEY_ENV, None)
         check_audit_log(config)
         return args.handler(config, args, clock=clock, stdout=stdout, stderr=stderr,
                             create_session=create_session or _default_create_session)

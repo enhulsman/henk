@@ -36,6 +36,10 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "jsonschema>=4.0",
+    # The relay isolation tests drive the real websockets client class against
+    # in-memory stubs (pam-group-relay task 2.4). Same package the `runtime`
+    # extra ships; the SDK stays out of the test path.
+    "websockets>=13.0",
 ]
 
 [tool.pytest.ini_options]

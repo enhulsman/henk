@@ -887,3 +887,56 @@ async def test_a_real_timeout_cancels_the_pending_read_and_intake_recovers():
     assert [e.title for e in events] == ["before", "after"]
     assert stream.cancelled == 1, "the pending read was not cancelled"
     assert stream.since_calls == [None, "a1"]
+
+
+async def test_non_object_frame_logs_without_body_and_resumes_from_same_cursor(tmp_path, caplog):
+    from contextlib import aclosing
+
+    from henk.events.checkpoint import OffsetCheckpoint
+
+    cursor_path = tmp_path / "cursor"
+    checkpoint = OffsetCheckpoint(cursor_path)
+    assert checkpoint.write("previous")
+    cursor_mtime = cursor_path.stat().st_mtime_ns
+    canary = "non-object-frame-body-canary"
+    stream = FakeStream([[[canary]], [_msg("next", "after reconnect")]])
+    delays = []
+    intake = EventIntake(
+        stream, initial_offset=checkpoint.read(), sleep=_recording_sleep(delays),
+    )
+
+    async with aclosing(intake.events()) as events:
+        assert (await anext(events)).id == "next"
+
+    assert stream.since_calls == ["previous", "previous"]
+    assert delays == [1.0]
+    assert checkpoint.read() == "previous"
+    assert cursor_path.stat().st_mtime_ns == cursor_mtime
+    messages = [record.getMessage() for record in caplog.records]
+    assert messages == [
+        "event stream failed (ntfy frame was not an object); reconnecting from since=previous in 1.0s",
+    ]
+    assert canary not in repr(caplog.records[0].__dict__)
+
+
+async def test_stream_backoff_keeps_exact_delays_and_saturates_without_overflow():
+    from henk.events.intake import ResumableEventStream
+
+    for base, cap, delays in (
+        (1.0, 30.0, [1.0, 2.0, 4.0, 8.0, 16.0] + [30.0] * 8),
+        (0.75, 12.5, [0.75, 1.5, 3.0, 6.0, 12.0] + [12.5] * 8),
+    ):
+        actual = []
+        stream = ResumableEventStream(
+            FakeStream([[]]), sleep=_recording_sleep(actual), backoff_base=base, max_backoff=cap,
+        )
+        for penalty in range(13):
+            assert stream._penalty == penalty
+            await stream._backoff("test disconnect")
+        assert actual == delays
+
+        for penalty in (1023, 1024, 5000, 10**6):
+            stream._penalty = penalty
+            await stream._backoff("test prolonged outage")
+            assert stream._penalty == penalty + 1
+        assert actual[13:] == [cap] * 4

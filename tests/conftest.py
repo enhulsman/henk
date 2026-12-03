@@ -261,6 +261,12 @@ class FakeBridge:
         self.send_results: list = []
         self.send_faults: list[Exception | None] = []
         self.next_timestamp = 1761830400000
+        #: What ``list_groups`` answers: the decoded group list, or an exception
+        #: to raise. Empty by default, so no configured group is known.
+        self.groups: object = []
+        self.group_reads = 0
+        #: (group id, text) per relay send, as the adapter named the group.
+        self.group_sends: list[tuple[str, str]] = []
 
     async def receive(self) -> AsyncIterator[dict]:
         for item in self._script:
@@ -298,6 +304,19 @@ class FakeBridge:
         self.sends.append((recipient, text))
         self.requests.append(request)
         return returned
+
+    async def send_group(self, group_id: str, text: str):
+        """A relay send. It goes through ``send`` so a test double that holds or
+        fails ``send`` holds or fails group sends too; ``sends`` records the group
+        by the id the adapter named, not by the bridge's own send form."""
+        self.group_sends.append((group_id, text))
+        return await self.send(group_id, text)
+
+    async def list_groups(self):
+        self.group_reads += 1
+        if isinstance(self.groups, Exception):
+            raise self.groups
+        return self.groups
 
     async def _ack(self, operation: str, recipient: str) -> None:
         self.ack_attempts.append((operation, recipient))

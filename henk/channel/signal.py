@@ -13,24 +13,37 @@ lazily imports its websocket dependency.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
-from typing import AsyncIterator, Awaitable, Callable, Optional, Protocol, TypeVar
+from contextlib import aclosing, nullcontext
+from typing import TYPE_CHECKING, AsyncIterator, Awaitable, Callable, Protocol, TypeVar
 
 from henk.channel.base import (
     DEFAULT_SAFE_LENGTH,
     ApprovalPrompt,
     InboundMessage,
     InboundReaction,
+    NotRelayable,
     PromptOutcome,
     PromptSent,
+    RelayMembershipChanged,
+    RelayMessage,
+    RelayReaction,
     SendOutcome,
     split_message,
 )
+from henk.relay.envelope import inbox_text_fits
+from henk.relay.membership import RelayMembership, RelaySendBlocked
+
+if TYPE_CHECKING:
+    from henk.config import RelayConfig
 
 logger = logging.getLogger("henk.channel.signal")
 
 _T = TypeVar("_T")
+_MAX_SIGNAL_TIMESTAMP = 2**63 - 1
+_MAX_TIMESTAMP_DIGITS = len(str(_MAX_SIGNAL_TIMESTAMP))
 
 #: The adapter's standing owner-facing notice for a reply that was cut off. Only
 #: correct for the reply path — a proactive send's notice is its caller's, since
@@ -107,6 +120,20 @@ class SignalBridge(Protocol):
         """
         ...
 
+    async def send_group(self, group_id: str, text: str) -> int | None:
+        """Send one plain message to the group an envelope names ``group_id``.
+
+        The bridge owns the translation to its own send form. Same errors and
+        return value as ``send``.
+        """
+        ...
+
+    async def list_groups(self) -> object:
+        """Return the bridge's decoded list of the account's groups, members
+        expanded where the bridge can. May raise SignalBridgeError, whose text
+        carries nothing of the response."""
+        ...
+
     async def send_receipt(self, recipient: str, timestamp: int) -> None:
         """Send a ``read`` receipt for the message sent at ``timestamp``.
 
@@ -139,6 +166,7 @@ class SignalAdapter:
         max_send_attempts: int = 3,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         styled_prompts: bool = False,
+        relay: RelayConfig | None = None,
     ) -> None:
         self._bridge = bridge
         #: Prompts and their edits in styled text (approval-reactions D5). Fixed for
@@ -148,6 +176,9 @@ class SignalAdapter:
         self._styled_prompts = styled_prompts
         self._account = account
         self._owner = owner
+        self._relay = relay
+        self._relay_probe: tuple[RelayConfig, RelayMembership] | None = None
+        self._relay_membership: RelayMembership | None = None
         self._safe_length = safe_length
         self._backoff_base = backoff_base
         self._max_backoff = max_backoff
@@ -174,19 +205,29 @@ class SignalAdapter:
         #: D2): an edit is a send, and must not land inside another message's chunks.
         self._send_lock = asyncio.Lock()
 
-    async def messages(self) -> AsyncIterator[InboundMessage | InboundReaction]:
-        """Yield inbound messages and reactions, reconnecting with backoff on errors.
+    async def messages(self) -> AsyncIterator[
+        InboundMessage | InboundReaction | RelayMessage | RelayReaction
+        | NotRelayable | RelayMembershipChanged
+    ]:
+        """Yield inbound items, reconnecting with backoff on transport errors.
 
         A transport failure never propagates: it is logged, the adapter backs
         off, and the receive loop restarts. The agent process stays alive.
+
+        A membership update arrives only on this stream, so one sent while the
+        stream is down can be missed. Every exit therefore revokes the relay's
+        cached roster, and so does reopening the stream: no group send rides
+        on a roster read before or during the gap.
         """
         attempt = 0
         while True:
             try:
-                async for envelope in self._bridge.receive():
-                    message = self._convert(envelope)
-                    if message is not None:
-                        yield message
+                stream = self._bridge.receive()
+                async with aclosing(stream) if hasattr(stream, "aclose") else nullcontext(stream):
+                    async for envelope in stream:
+                        message = self._convert(envelope)
+                        if message is not None:
+                            yield message
             except SignalBridgeError as exc:
                 # Grow the backoff per consecutive error. We deliberately do NOT
                 # reset on every yielded envelope: a bridge that flaps (one
@@ -196,28 +237,114 @@ class SignalAdapter:
                     self._backoff_base * (2**attempt), self._max_backoff
                 )
                 attempt += 1
+                # A websocket close reason can echo a relay frame or its group.
+                relay_configured = self._relay is not None or self._relay_probe is not None
+                detail = "bridge error" if relay_configured else exc
                 logger.warning(
-                    "signal bridge receive failed (%s); backing off %.1fs", exc, delay
+                    "signal bridge receive failed (%s); backing off %.1fs", detail, delay
                 )
+                self._revoke_relay_roster()
                 await self._sleep(delay)
             else:
                 # The receive stream ended cleanly; reset backoff, brief pause.
                 attempt = 0
+                self._revoke_relay_roster()
                 await self._sleep(self._backoff_base)
+            self._revoke_relay_roster()
+
+    def _revoke_relay_roster(self) -> None:
+        """Make the next relay group send wait for a newly read roster."""
+        probe = self._relay_probe
+        membership = self._relay_membership if probe is None else probe[1]
+        if membership is not None:
+            membership.invalidate()
 
     async def send(self, text: str) -> SendOutcome:
         """Reply path: the adapter's own standing notice describes a failure."""
-        return await self._send_serialized(
+        outcome, _ = await self._send_serialized(
             lambda: self._send_message(text, failure_notice=REPLY_FAILURE_NOTICE)
         )
+        return outcome
 
     async def send_proactive(
         self, text: str, *, failure_notice: str | None = None
     ) -> SendOutcome:
         """Agent-initiated path: the caller owns the owner-facing notice."""
-        return await self._send_serialized(
+        outcome, _ = await self._send_serialized(
             lambda: self._send_message(text, failure_notice=failure_notice)
         )
+        return outcome
+
+    async def read_relay_members(
+        self, relay: RelayConfig | None = None,
+    ) -> frozenset[str] | None:
+        """Return the configured group's verified, normalized identities.
+
+        Startup can supply the relay configuration before enabling conversion.
+        ``None`` means unverified: no relay, a failed read, a group the bridge
+        does not list exactly once under the configured id, or a member list in
+        a shape this does not know. Each member reads as the identity it is
+        configured under (the bridge may list a number where the configuration
+        holds a UUID), so the caller compares like with like; anyone else keeps
+        the identity the bridge gave and makes the roster differ. Built from the
+        bridge's source; owner probe 7.5 confirms it on rp5.
+        """
+        if relay is None:
+            relay = self._relay
+        if relay is None:
+            return None
+        try:
+            groups = await self._bridge.list_groups()
+        except SignalBridgeError:
+            # No detail: a bridge error can echo the account or a group.
+            logger.warning("relay member read failed")
+            return None
+        return _relay_roster(groups, relay.group_id, {*relay.members, self._account})
+
+    def prepare_relay(self, relay: RelayConfig, membership: RelayMembership) -> None:
+        """Watch for roster updates before starting the startup read."""
+        self._relay_probe = (relay, membership)
+
+    def attach_relay_membership(self, membership: RelayMembership) -> None:
+        """Bind the membership shared by the relay workers before starting them."""
+        self._relay_membership = membership
+
+    def activate_relay(self, relay: RelayConfig, membership: RelayMembership) -> None:
+        """Enable the checked relay on the adapter already receiving owner DMs."""
+        if not membership.startup_passed:
+            raise ValueError("Pam relay startup check did not pass")
+        self.attach_relay_membership(membership)
+        self._relay = relay
+        self._relay_probe = None
+
+    async def send_relay(
+        self, text: str, *, check_first_send: Callable[[], None] | None = None,
+    ) -> tuple[SendOutcome, str | None]:
+        """Send to the configured relay group without a failure notice.
+
+        If split, the reference names the last successfully sent chunk, when
+        the bridge provides its timestamp. With no relay, no send is attempted.
+        RelaySendBlocked lets callers recheck membership after releasing the lock.
+        """
+        relay = self._relay
+        if relay is None or not isinstance(relay.group_id, str) or not relay.group_id.strip():
+            return SendOutcome.FAILED, None
+        membership = self._relay_membership
+        pause_count = membership.pause_count if membership is not None else None
+        try:
+            outcome, timestamp = await self._send_serialized(
+                lambda: self._send_message(
+                    text, failure_notice=None, to_relay=True,
+                    check_first_send=check_first_send, relay_pause_count=pause_count,
+                )
+            )
+        except UnicodeEncodeError:
+            logger.warning("relay send rejected invalid UTF-8")
+            return SendOutcome.FAILED, None
+        try:
+            return outcome, _mint_sent_ref(timestamp)
+        except ValueError:
+            return outcome, None
 
     async def _send_serialized(self, sequence: Callable[[], Awaitable[_T]]) -> _T:
         """Run one whole send sequence under the send mutex (design D3).
@@ -233,9 +360,11 @@ class SignalAdapter:
             return await sequence()
 
     async def _send_message(
-        self, text: str, *, failure_notice: str | None
-    ) -> SendOutcome:
-        """The one send sequence both message operations share (design D3).
+        self, text: str, *, failure_notice: str | None, to_relay: bool = False,
+        check_first_send: Callable[[], None] | None = None,
+        relay_pause_count: int | None = None,
+    ) -> tuple[SendOutcome, int | None]:
+        """The shared message sequence returns the outcome and last sent timestamp.
 
         Shared rather than one wrapper calling the other: re-entering the other
         operation would deadlock outright once a send mutex exists, and the notice
@@ -246,9 +375,20 @@ class SignalAdapter:
         if not chunks:
             # No chunk was attempted, so nothing was delivered — and no notice:
             # a banner claiming a delivery failure here would be false.
-            return SendOutcome.FAILED
+            return SendOutcome.FAILED, None
+        last_timestamp = None
         for index, chunk in enumerate(chunks):
-            if not await self._send_chunk(chunk):
+            try:
+                delivered, timestamp = await self._send_with_retry(
+                    chunk, to_relay=to_relay, relay_pause_count=relay_pause_count,
+                    check_first_send=check_first_send if index == 0 else None,
+                )
+            except RelaySendBlocked:
+                if not index:
+                    raise
+                # A caller cannot safely resend a part whose first chunks arrived.
+                return SendOutcome.PARTIAL, last_timestamp
+            if not delivered:
                 # A chunk failed permanently. Do NOT silently truncate: stop
                 # (later chunks would arrive out of order) and tell the owner the
                 # message was cut off, if this path has a notice to give.
@@ -267,25 +407,25 @@ class SignalAdapter:
                     # never alters what this send reports. It is sent while the
                     # lock is still held, which is what "within the same
                     # serialized sequence" means.
-                    await self._send_chunk(failure_notice, attempts=1)
+                    await self._send_with_retry(failure_notice, attempts=1)
                 # The condition is "not delivered, having attempted a chunk" —
                 # not "partial". A wholly-failed single-chunk send is the most
                 # common failure shape, and a partial-only condition would drop
                 # the notice exactly there.
-                return SendOutcome.PARTIAL if index else SendOutcome.FAILED
-        return SendOutcome.DELIVERED
-
-    async def _send_chunk(self, chunk: str, *, attempts: int | None = None) -> bool:
-        """Send one chunk with backoff. Returns True if delivered, False if given up.
-
-        ``attempts`` overrides the configured retry budget (the failure notice
-        gets exactly one try).
-        """
-        delivered, _ = await self._send_with_retry(chunk, attempts=attempts)
-        return delivered
+                outcome = SendOutcome.PARTIAL if index else SendOutcome.FAILED
+                return outcome, last_timestamp
+            last_timestamp = timestamp
+        return SendOutcome.DELIVERED, last_timestamp
 
     async def _send_with_retry(
-        self, text: str, *, attempts: int | None = None, styled: bool = False
+        self,
+        text: str,
+        *,
+        attempts: int | None = None,
+        styled: bool = False,
+        to_relay: bool = False,
+        check_first_send: Callable[[], None] | None = None,
+        relay_pause_count: int | None = None,
     ) -> tuple[bool, int | None]:
         """Send one message with backoff: ``(delivered, the bridge's timestamp)``.
 
@@ -294,21 +434,37 @@ class SignalAdapter:
         what it was before styling existed.
         """
         budget = self._max_send_attempts if attempts is None else attempts
+        # A flag, never a recipient: the only two destinations this adapter can
+        # name are the owner and the configured relay group. A relay send's bridge
+        # error is not logged in detail, because it can echo the text.
+        recipient = self._relay.group_id if to_relay else self._owner
         extra = {"styled": True} if styled else {}
         attempt = 0
         while True:
+            if check_first_send is not None:
+                check_first_send()
+            if to_relay:
+                membership = self._relay_membership
+                if membership is None or not membership.startup_passed:
+                    return False, None
+                if membership.pause_count != relay_pause_count or not membership.can_send():
+                    raise RelaySendBlocked
             try:
-                returned = await self._bridge.send(self._owner, text, **extra)
+                if to_relay:
+                    returned = await self._bridge.send_group(recipient, text)
+                else:
+                    returned = await self._bridge.send(recipient, text, **extra)
                 return True, returned
             except SignalBridgeError as exc:
+                detail = "bridge error" if to_relay else exc
                 attempt += 1
                 if attempt >= budget:
-                    logger.error("giving up sending after %d attempts: %s", attempt, exc)
+                    logger.error("giving up sending after %d attempts: %s", attempt, detail)
                     return False, None
                 delay = min(
                     self._backoff_base * (2 ** (attempt - 1)), self._max_backoff
                 )
-                logger.warning("signal send failed (%s); retry in %.1fs", exc, delay)
+                logger.warning("signal send failed (%s); retry in %.1fs", detail, delay)
                 await self._sleep(delay)
 
     # --- Approval prompts (approval-reactions D2, D5) ---------------------------
@@ -398,15 +554,120 @@ class SignalAdapter:
 
     def _convert(
         self, envelope: dict
-    ) -> Optional[InboundMessage | InboundReaction]:
+    ) -> (
+        InboundMessage | InboundReaction | RelayMessage | RelayReaction
+        | NotRelayable | RelayMembershipChanged | None
+    ):
         """Convert a signal-cli-rest-api envelope to a channel-neutral item.
 
-        Returns ``None`` for envelopes that are neither user text nor a reaction
-        (receipts, typing indicators, empty data messages). A reaction envelope
-        carries a null ``message`` and becomes an ``InboundReaction``, never an
-        ``InboundMessage`` (approval-reactions D3).
+        With a relay configured, check the group before ordinary inbound
+        conversion. A malformed item must leave the receive loop running.
         """
         env = envelope.get("envelope", envelope)
+        probe = self._relay_probe
+        relay = self._relay if probe is None else probe[0]
+        if relay is None or not isinstance(env, dict):
+            return self._convert_inbound(env)
+
+        group_id = relay.group_id
+        data = env.get("dataMessage")
+        edit = env.get("editMessage")
+        edited_data = edit.get("dataMessage") if isinstance(edit, dict) else None
+        sync = env.get("syncMessage")
+        sent = sync.get("sentMessage") if isinstance(sync, dict) else None
+        names_relay = any(_names_group(message, group_id) for message in (data, edited_data, sent))
+        if probe is not None and not names_relay:
+            return self._convert_inbound(env)
+
+        try:
+            # One envelope carries one message shape; JSON null counts as absent.
+            # Two shapes of which any names the relay group is malformed, so a
+            # relay-group text can never ride along with a direct message.
+            if names_relay and sum(shape is not None for shape in (data, edit, sync)) > 1:
+                raise ValueError("conflicting relay message shapes")
+
+            if data is None:
+                data = edited_data
+            if isinstance(data, dict):
+                group = _group_info(data)
+                if group.get("groupId") == group_id:
+                    relay_item = self._convert_relay(
+                        env, data, group, updates_only=probe is not None,
+                    )
+                    if probe is None:
+                        if relay_item is not None:
+                            return relay_item
+                        return self._convert_inbound(env)
+                    if isinstance(relay_item, RelayMembershipChanged):
+                        # Invalidate here so a snapshot already in flight cannot verify.
+                        probe[1].invalidate()
+                    else:
+                        _relay_timestamp(env, data)
+                    return None
+            elif isinstance(sent, dict) and _group_info(sent).get("groupId") == group_id:
+                if probe is not None:
+                    _relay_sender(env)
+                    _relay_timestamp(env, sent)
+                    return None
+                logger.info("dropped relay group sync copy")
+        except Exception:  # noqa: BLE001 - drop just this item without logging its content
+            logger.warning("dropped malformed Signal envelope")
+            return None
+        return self._convert_inbound(env)
+
+    def _convert_relay(
+        self, env: dict, data: dict, group: dict, *, updates_only: bool,
+    ) -> RelayMessage | RelayReaction | NotRelayable | RelayMembershipChanged | None:
+        """Convert a message in the configured group if the relay claims it."""
+        sender = _relay_sender(env)
+        update_type = group.get("type")
+        if isinstance(update_type, str) and update_type == "UPDATE":
+            return RelayMembershipChanged()
+        reaction = data.get("reaction")
+        # Checked before the probe-phase return so it gets the fixed warning.
+        if reaction is not None and not isinstance(reaction, dict):
+            raise ValueError("invalid reaction")
+        if updates_only or not sender or sender != self._owner:
+            return None
+        if env.get("editMessage") is not None:
+            return NotRelayable()
+        if reaction is not None:
+            return self._convert_relay_reaction(env, data, reaction)
+
+        body = data.get("message")
+        attachments = data.get("attachments")
+        if (
+            (attachments is not None and not isinstance(attachments, list))
+            or attachments
+            or data.get("sticker") is not None
+            or data.get("remoteDelete") is not None
+            or not isinstance(body, str)
+            or not inbox_text_fits(body)
+        ):
+            return NotRelayable()
+        timestamp = _relay_timestamp(env, data)
+        return RelayMessage(body, timestamp, _mint_channel_ref(timestamp))
+
+    def _convert_relay_reaction(
+        self, env: dict, data: dict, reaction: dict
+    ) -> RelayReaction | None:
+        author = reaction.get("targetAuthorNumber")
+        emoji = reaction.get("emoji")
+        if (
+            reaction.get("isRemove") is not False
+            or not isinstance(author, str)
+            or author != self._account
+            or not isinstance(emoji, str)
+            or not emoji
+        ):
+            return None
+        target_ref = _mint_sent_ref(reaction.get("targetSentTimestamp"))
+        timestamp = _relay_timestamp(env, data)
+        if target_ref is None or not timestamp:
+            return None
+        return RelayReaction(emoji, timestamp, target_ref)
+
+    def _convert_inbound(self, env: dict) -> InboundMessage | InboundReaction | None:
         data = env.get("dataMessage")
         if not isinstance(data, dict):
             return None
@@ -464,15 +725,105 @@ class SignalAdapter:
         )
 
 
-def _mint_channel_ref(raw_ts: object) -> str | None:
-    """The message's sender timestamp as a decimal string, which a receipt names.
+def _names_group(message: object, group_id: str) -> bool:
+    """Look up a group id in bridge JSON without validating other fields."""
+    if type(message) is not dict:
+        return False
+    group = message.get("groupInfo")
+    if type(group) is not dict:
+        return False
+    ident = group.get("groupId")
+    return type(ident) is str and ident == group_id
 
-    ``None`` for a timestamp-less (absent or zero) envelope rather than ``"0"``,
-    which the receipt endpoint would reject on every such message (design D2).
-    Only an integer is minted: the bridge reports milliseconds as a JSON integer,
-    and anything else is not something a receipt could name exactly.
+
+def _relay_sender(env: dict) -> str:
+    # JSON null counts as absent. Other non-string senders are malformed.
+    sender = env.get("sourceUuid")
+    if sender is None or sender == "":
+        sender = env.get("source")
+        if sender is None:
+            sender = ""
+    if not isinstance(sender, str):
+        raise ValueError("invalid relay sender")
+    return sender
+
+
+def _relay_roster(groups: object, group_id: str, configured: set[str]) -> frozenset[str] | None:
+    """The members of the one listed group whose ``internal_id`` is ``group_id``.
+
+    ``internal_id`` is the form an envelope's ``groupInfo.groupId`` carries, so a
+    configuration holding the bridge's send form finds no group and stays off.
+    A member is a string, or an object with ``number`` and ``uuid`` (the expanded
+    list). Pending invites and requests are not members: they cannot read the
+    group, and joining arrives as a group update that forces a new read.
+    Anything else is unverified, and so is an identifier listed twice: two
+    entries must never fold into one configured identity.
     """
-    if isinstance(raw_ts, bool) or not isinstance(raw_ts, int) or raw_ts <= 0:
+    if not isinstance(groups, list):
+        return None
+    listed = [
+        entry for entry in groups
+        if isinstance(entry, dict) and entry.get("internal_id") == group_id
+    ]
+    if len(listed) != 1 or not isinstance(listed[0].get("members"), list):
+        return None
+    roster: set[str] = set()
+    seen: set[str] = set()
+    for member in listed[0]["members"]:
+        if isinstance(member, str):
+            identifiers = [member]
+        elif isinstance(member, dict):
+            identifiers = [member.get("uuid"), member.get("number")]
+        else:
+            return None
+        if any(value is not None and not isinstance(value, str) for value in identifiers):
+            return None
+        identifiers = [value for value in identifiers if value]
+        if not identifiers or seen.intersection(identifiers):
+            return None
+        seen.update(identifiers)
+        roster.add(next((value for value in identifiers if value in configured), identifiers[0]))
+    return frozenset(roster)
+
+
+def _group_send_recipient(group_id: str) -> str:
+    """The bridge's send form of a group id: the only place that knows it.
+
+    signal-cli-rest-api addresses a group in ``/v2/send`` as ``group.`` plus the
+    base64 of the id that envelopes and the group list's ``internal_id`` carry;
+    an id without the prefix is taken for a username. Read from the bridge's
+    source; owner probe 7.3 confirms it on rp5.
+    """
+    return "group." + base64.b64encode(group_id.encode()).decode("ascii")
+
+
+def _group_info(data: dict) -> dict:
+    if "groupInfo" not in data:
+        return {}
+    group = data["groupInfo"]
+    if not isinstance(group, dict) or not isinstance(group.get("groupId"), str):
+        raise ValueError("invalid group information")
+    return group
+
+
+def _relay_timestamp(env: dict, data: dict) -> int:
+    timestamp = data.get("timestamp")
+    if timestamp is None or (type(timestamp) is int and timestamp == 0):
+        timestamp = env.get("timestamp")
+    if timestamp is None:
+        return 0
+    if type(timestamp) is not int or not 0 <= timestamp <= _MAX_SIGNAL_TIMESTAMP:
+        raise ValueError("invalid relay timestamp")
+    return timestamp
+
+
+def _mint_channel_ref(raw_ts: object) -> str | None:
+    """The message's positive signed 64-bit Signal timestamp as a decimal string.
+
+    The bridge reports milliseconds as a JSON integer. Values outside this range,
+    including absent or zero timestamps, cannot mint a receipt reference (design D2).
+    """
+    if type(raw_ts) is not int or not 0 < raw_ts <= _MAX_SIGNAL_TIMESTAMP:
         return None
     return str(raw_ts)
 
@@ -493,14 +844,13 @@ def _sent_timestamp(raw: object) -> int | None:
     """A sent timestamp as a positive int, whatever JSON type carried it.
 
     The bridge reports a send response's timestamp as a JSON string and a
-    reaction's target as an integer. Only a positive integer, or a string of ASCII
-    digits naming one exactly, is accepted: anything else (absent, a bool, a
-    float, a sign, padding) is ``None``.
+    reaction's target as an integer. Both forms must represent a positive
+    64-bit Signal timestamp.
     """
     if isinstance(raw, bool):
         return None
     if isinstance(raw, int):
-        return raw if raw > 0 else None
+        return raw if 0 < raw <= _MAX_SIGNAL_TIMESTAMP else None
     if isinstance(raw, str):
         return _parse_channel_ref(raw)
     return None
@@ -514,12 +864,15 @@ def _parse_channel_ref(channel_ref: object) -> int | None:
     a sign, underscores, non-ASCII digits, leading zeros) is refused without a
     bridge request rather than sent as a receipt for some other message.
     """
-    if not isinstance(channel_ref, str) or not channel_ref.isascii():
-        return None
-    if not channel_ref.isdigit():
+    if (
+        not isinstance(channel_ref, str)
+        or len(channel_ref) > _MAX_TIMESTAMP_DIGITS
+        or not channel_ref.isascii()
+        or not channel_ref.isdigit()
+    ):
         return None
     value = int(channel_ref)
-    if value <= 0 or str(value) != channel_ref:
+    if not 0 < value <= _MAX_SIGNAL_TIMESTAMP or str(value) != channel_ref:
         return None
     return value
 
@@ -642,11 +995,13 @@ class SignalCliRestBridge:
         *,
         send_timeout: float,
         open_timeout: float,
+        relay_configured: bool = False,
     ):
         self._base_url = base_url.rstrip("/")
         self._account = account
         self._send_timeout = send_timeout
         self._open_timeout = open_timeout
+        self._relay_configured = relay_configured
 
     def _build_client(self):
         """The ONLY place an HTTP client is constructed, so no phase goes unbounded.
@@ -671,7 +1026,12 @@ class SignalCliRestBridge:
                 async for raw in socket:
                     yield json.loads(raw)
         except Exception as exc:  # noqa: BLE001 - normalise every failure
-            raise SignalBridgeError(f"receive websocket failed: {exc}") from exc
+            if not self._relay_configured:
+                raise SignalBridgeError(f"receive websocket failed: {exc}") from exc
+        else:
+            return
+        # Leave the handler before raising so __context__ holds no bridge error.
+        raise SignalBridgeError("receive websocket failed") from None
 
     async def send(
         self,
@@ -706,6 +1066,33 @@ class SignalCliRestBridge:
         except Exception as exc:  # noqa: BLE001
             raise SignalBridgeError(f"send failed: {exc}") from exc
         return _response_timestamp(resp)
+
+    async def send_group(self, group_id: str, text: str) -> int | None:
+        """POST one plain message to a group, named as envelopes name it."""
+        return await self.send(_group_send_recipient(group_id), text)
+
+    async def list_groups(self) -> object:
+        """GET the account's groups, members expanded to number and UUID.
+
+        A bridge that predates ``expand`` ignores it and lists members as
+        strings; the member read takes both. The error carries no detail: the
+        request path holds the account and a response can hold names and ids.
+        """
+        groups: object = None
+        failed = False
+        try:
+            async with self._build_client() as client:
+                resp = await client.get(
+                    f"{self._base_url}/v1/groups/{self._account}", params={"expand": "true"}
+                )
+                resp.raise_for_status()
+                groups = resp.json()
+        except Exception:  # noqa: BLE001 - normalise every failure
+            failed = True
+        # Raised outside the handler so __context__ holds no bridge error.
+        if failed:
+            raise SignalBridgeError("group list failed") from None
+        return groups
 
     # Acknowledgement requests (owner-acknowledgement design D6/D7). Each is one
     # attempt through `_build_client`, with no retry and no bound of its own: the
@@ -765,7 +1152,7 @@ def _response_timestamp(response) -> int | None:
     """
     try:
         body = response.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if isinstance(body, list):
         if len(body) != 1:
